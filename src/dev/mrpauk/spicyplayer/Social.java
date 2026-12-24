@@ -1,0 +1,1448 @@
+package dev.mrpauk.spicyplayer;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ThreadLocalRandom;
+
+/**
+ * Система друзей SpicyPlayer: профиль (id + имя), заявки, присутствие «кто что слушает»,
+ * пересылка треков и плейлистов (лично другу) и группы — временные сессии совместного
+ * прослушивания, в которые хост приглашает друзей из своего списка.
+ *
+ * Транспорт — публичный MQTT-брокер (TLS 8883) через {@link Mqtt}: своего сервера нет.
+ * Топики (префикс spicyplayer/v1/):
+ *   u/&lt;id&gt;/in   — входящие сообщения пользователя (заявки, треки, плейлисты, приглашения, join/left, команды группы)
+ *   p/&lt;id&gt;      — присутствие (retained): имя, трек, играет/пауза, позиция, код группы
+ *   r/&lt;code&gt;    — состояние группы (retained, публикует только хост): трек, играет/пауза, позиция, время, состав
+ * Содержимое не шифруется на уровне приложения — брокер публичный, не для приватных данных.
+ * Все данные (друзья, заявки, входящие, группа) хранятся локально в SharedPreferences.
+ */
+public final class Social {
+
+    private static final String TAG = "SpicyPlayer";
+    private static final String PREFIX = "spicyplayer/v1/";
+    private static final String BROKER = "broker.hivemq.com";
+    private static final int PORT = 8883;
+    private static final String PREFS = "sp_social";
+    private static final String ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    private static final long ONLINE_MS = 30000;
+    private static final int MAX_INBOX = 40;
+
+    // ------------------------------------------------------------ models
+
+    public static final class Friend {
+        public String id = "";
+        public String name = "";
+        public long addedAt;
+        public Presence presence;
+        public FriendProfile profile;
+    }
+
+    /** Публичный профиль друга (приходит из retained-топика spicyplayer/v1/prof/<id>). */
+    public static final class FriendProfile {
+        public String name = "";
+        public boolean showTaste = true;
+        public boolean showPlaylists = true;
+        public final List<String> topArtists = new ArrayList<>();
+        public final List<UserPlaylists.Playlist> playlists = new ArrayList<>();
+        public final List<Track> signatureTracks = new ArrayList<>();
+        public long updatedAt;
+    }
+
+    public static final class Presence {
+        public String name = "";
+        public Track track;
+        public boolean playing;
+        public long posMs;
+        public long ts;
+        public String room = "";
+        public long receivedAt;
+
+        public boolean online() { return System.currentTimeMillis() - receivedAt < ONLINE_MS; }
+    }
+
+    /** Статус расширения Spicetify на ПК (что играет в официальном Spotify). */
+    public static final class PcStatus {
+        public boolean online = false;
+        public boolean playing = false;
+        public String uri = "";
+        public String title = "";
+        public String artist = "";
+        public long posMs = 0;
+        public long ts = 0;
+        public long receivedAt = 0;
+
+        public boolean live() { return online && System.currentTimeMillis() - receivedAt < 20000; }
+    }
+
+    public static final class Request {
+        public String id = "";
+        public String name = "";
+        public long ts;
+    }
+
+    public static final class InboxItem {
+        public String id = "";
+        public String kind = "";      // track | playlist | room
+        public String from = "";
+        public String fromName = "";
+        public long ts;
+        public Track track;
+        public String name = "";      // имя плейлиста / комнаты
+        public List<Track> tracks;
+        public String roomCode = "";
+        public String hostId = "";
+    }
+
+    public static final class RoomInfo {
+        public String code = "";
+        public String hostId = "";
+        public String hostName = "";
+        public String role = "";      // host | guest
+    }
+
+    public static final class RoomState {
+        public String hostId = "";
+        public String hostName = "";
+        public String code = "";
+        public Track track;
+        public boolean playing;
+        public long posMs;
+        public long ts;
+        public long receivedAt;
+        public List<Track> queue = new ArrayList<>();
+        public List<Member> members = new ArrayList<>();
+    }
+
+    /** Участник группы (кто сейчас слушает вместе с хостом). */
+    public static final class Member {
+        public String id = "";
+        public String name = "";
+        public long lastSeen;
+
+        public boolean online() { return System.currentTimeMillis() - lastSeen < ONLINE_MS; }
+    }
+
+    public interface Listener {
+        void onSocialChanged();
+        void onSocialToast(String msg);
+    }
+
+    // ------------------------------------------------------------ singleton
+
+    private static Social inst;
+
+    public static synchronized Social get(Context c) {
+        if (inst == null) inst = new Social(c.getApplicationContext());
+        return inst;
+    }
+
+    public static String normalizeId(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = Character.toUpperCase(trimmed.charAt(i));
+            if (ALPHABET.indexOf(ch) >= 0) b.append(ch);
+        }
+        return b.toString();
+    }
+
+    public static String formatId(String id) {
+        if (id == null) return "";
+        if (id.length() == 8) return id.substring(0, 4) + "-" + id.substring(4);
+        return id;
+    }
+
+    private final Context app;
+    private final SharedPreferences sp;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    private WeakReference<MainActivity> actRef = new WeakReference<>(null);
+
+    private Mqtt mqtt;
+    private boolean started = false;
+    private boolean connected = false;
+
+    private String myId = "";
+    private String myName = "Слушатель";
+    private final List<Friend> friends = new ArrayList<>();
+    private final List<Request> requests = new ArrayList<>();
+    private final List<String> outgoing = new ArrayList<>();
+    private final List<InboxItem> inbox = new ArrayList<>();
+    private final List<Member> members = new ArrayList<>();   // участники моей группы (только у хоста)
+    private RoomInfo room;
+    private RoomState roomState;
+    private volatile PcStatus pcStatus = new PcStatus();
+
+    // throttling / sync state (main thread)
+    private String lastPresenceKey = "";
+    private long lastPresenceAt = 0;
+    private String lastRoomTrackId = "";
+    private String lastRoomCode = "";
+    private boolean lastRoomPlaying = false;
+    private long lastRoomPos = 0;
+    private long lastRoomAt = 0;
+    private long lastGuestPlayAt = 0;
+    private String lastGuestPlayId = "";
+    private long lastGuestSeekAt = 0;
+    private long lastJoinSentAt = 0;
+
+    private Social(Context app) {
+        this.app = app;
+        this.sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        load();
+    }
+
+    public void attach(MainActivity a) {
+        actRef = new WeakReference<>(a);
+        if (a != null) {
+            // приходит на главный поток после старта
+            main.post(() -> { for (Listener l : listeners) { try { l.onSocialChanged(); } catch (Throwable ignored) {} } });
+        }
+    }
+
+    public void addListener(Listener l) {
+        if (l != null && !listeners.contains(l)) listeners.add(l);
+    }
+
+    public void removeListener(Listener l) {
+        if (l != null) listeners.remove(l);
+    }
+
+    private void fireChanged() {
+        main.post(() -> {
+            for (Listener l : listeners) {
+                try { l.onSocialChanged(); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private void fireToast(String msg) {
+        main.post(() -> {
+            for (Listener l : listeners) {
+                try { l.onSocialToast(msg); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    public void start() {
+        if (started) return;
+        started = true;
+        String cid = "sp-" + myId + "-" + Integer.toHexString(ThreadLocalRandom.current().nextInt(0x10000));
+        mqtt = new Mqtt(BROKER, PORT, cid, new Mqtt.Listener() {
+            @Override public void onMqttMessage(String topic, String payload, boolean retained) {
+                handleMessage(topic, payload);
+            }
+            @Override public void onMqttState(boolean ok) {
+                connected = ok;
+                if (ok) {
+                    resubscribeAll();
+                    publishProfile();
+                }
+                fireChanged();
+            }
+        });
+        mqtt.subscribe(PREFIX + "u/" + myId + "/in");
+        mqtt.subscribe(PREFIX + "pc/" + myId + "/status");
+        mqtt.start();
+    }
+
+    public void stop() {
+        started = false;
+        connected = false;
+        if (mqtt != null) { try { mqtt.stop(); } catch (Throwable ignored) {} mqtt = null; }
+    }
+
+    public boolean isConnected() { return connected; }
+
+    /** MQTT-соединение прямо сейчас живое (нужно для отправки команд на ПК). */
+    public boolean mqttConnected() {
+        Mqtt m = mqtt;
+        return m != null && m.isConnected();
+    }
+
+    /** Публикация в топик команд ПК: spicyplayer/v1/pc/<id>/cmd (non-retained). */
+    public boolean pcPublish(String payload) {
+        Mqtt m = mqtt;
+        if (m == null || !m.isConnected()) return false;
+        m.publish(PREFIX + "pc/" + myId + "/cmd", payload, false);
+        return true;
+    }
+
+    /** Статус расширения Spicetify на ПК (последний полученный). */
+    public PcStatus pcStatus() { return pcStatus; }
+
+    private void resubscribeAll() {
+        Mqtt m = mqtt;
+        if (m == null) return;
+        m.subscribe(PREFIX + "u/" + myId + "/in");
+        m.subscribe(PREFIX + "pc/" + myId + "/status");
+        List<Friend> fs;
+        synchronized (this) { fs = new ArrayList<>(friends); }
+        for (Friend f : fs) {
+            m.subscribe(PREFIX + "p/" + f.id);
+            m.subscribe(PREFIX + "prof/" + f.id);
+        }
+        RoomInfo r = room;
+        if (r != null && "guest".equals(r.role)) m.subscribe(PREFIX + "r/" + r.code);
+    }
+
+    // ------------------------------------------------------------ persistence
+
+    private void load() {
+        myId = sp.getString("id", "");
+        if (myId.isEmpty()) {
+            myId = genId();
+            sp.edit().putString("id", myId).apply();
+        }
+        myName = sp.getString("name", "Слушатель");
+        try {
+            JSONArray a = new JSONArray(sp.getString("friends", "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o == null) continue;
+                Friend f = new Friend();
+                f.id = o.optString("id", "");
+                f.name = o.optString("name", "");
+                f.addedAt = o.optLong("addedAt", 0);
+                if (!f.id.isEmpty()) friends.add(f);
+            }
+            JSONArray rq = new JSONArray(sp.getString("requests", "[]"));
+            for (int i = 0; i < rq.length(); i++) {
+                JSONObject o = rq.optJSONObject(i);
+                if (o == null) continue;
+                Request r = new Request();
+                r.id = o.optString("id", "");
+                r.name = o.optString("name", "");
+                r.ts = o.optLong("ts", 0);
+                if (!r.id.isEmpty()) requests.add(r);
+            }
+            JSONArray og = new JSONArray(sp.getString("outgoing", "[]"));
+            for (int i = 0; i < og.length(); i++) outgoing.add(og.optString(i, ""));
+            JSONArray ib = new JSONArray(sp.getString("inbox", "[]"));
+            for (int i = 0; i < ib.length(); i++) {
+                JSONObject o = ib.optJSONObject(i);
+                if (o == null) continue;
+                InboxItem it = new InboxItem();
+                it.id = o.optString("id", "");
+                it.kind = o.optString("kind", "");
+                it.from = o.optString("from", "");
+                it.fromName = o.optString("fromName", "");
+                it.ts = o.optLong("ts", 0);
+                JSONObject tj = o.optJSONObject("track");
+                if (tj != null) it.track = Track.fromJson(tj);
+                it.name = o.optString("name", "");
+                JSONArray ta = o.optJSONArray("tracks");
+                if (ta != null) it.tracks = Track.listFromJson(ta);
+                it.roomCode = o.optString("roomCode", "");
+                it.hostId = o.optString("hostId", "");
+                inbox.add(it);
+            }
+            JSONObject rj = new JSONObject(sp.getString("room", "{}"));
+            if (rj.length() > 0) {
+                RoomInfo r = new RoomInfo();
+                r.code = rj.optString("code", "");
+                r.hostId = rj.optString("hostId", "");
+                r.hostName = rj.optString("hostName", "");
+                r.role = rj.optString("role", "");
+                if (!r.code.isEmpty()) room = r;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "social load: " + t);
+        }
+    }
+
+    private void save() {
+        try {
+            JSONArray a = new JSONArray();
+            for (Friend f : friends) {
+                JSONObject o = new JSONObject();
+                o.put("id", f.id);
+                o.put("name", f.name == null ? "" : f.name);
+                o.put("addedAt", f.addedAt);
+                a.put(o);
+            }
+            JSONArray rq = new JSONArray();
+            for (Request r : requests) {
+                JSONObject o = new JSONObject();
+                o.put("id", r.id);
+                o.put("name", r.name == null ? "" : r.name);
+                o.put("ts", r.ts);
+                rq.put(o);
+            }
+            JSONArray og = new JSONArray();
+            for (String s : outgoing) og.put(s);
+            JSONArray ib = new JSONArray();
+            for (InboxItem it : inbox) {
+                JSONObject o = new JSONObject();
+                o.put("id", it.id);
+                o.put("kind", it.kind);
+                o.put("from", it.from);
+                o.put("fromName", it.fromName == null ? "" : it.fromName);
+                o.put("ts", it.ts);
+                if (it.track != null) o.put("track", it.track.toJson());
+                o.put("name", it.name == null ? "" : it.name);
+                if (it.tracks != null) o.put("tracks", Track.listToJson(it.tracks));
+                o.put("roomCode", it.roomCode == null ? "" : it.roomCode);
+                o.put("hostId", it.hostId == null ? "" : it.hostId);
+                ib.put(o);
+            }
+            JSONObject rj = new JSONObject();
+            RoomInfo r = room;
+            if (r != null) {
+                rj.put("code", r.code);
+                rj.put("hostId", r.hostId);
+                rj.put("hostName", r.hostName == null ? "" : r.hostName);
+                rj.put("role", r.role);
+            }
+            sp.edit().putString("friends", a.toString())
+                    .putString("requests", rq.toString())
+                    .putString("outgoing", og.toString())
+                    .putString("inbox", ib.toString())
+                    .putString("room", rj.toString())
+                    .putString("name", myName == null ? "" : myName)
+                    .apply();
+        } catch (Throwable t) {
+            Log.w(TAG, "social save: " + t);
+        }
+    }
+
+    private static String genId() {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < 8; i++) b.append(ALPHABET.charAt(ThreadLocalRandom.current().nextInt(ALPHABET.length())));
+        return b.toString();
+    }
+
+    // ------------------------------------------------------------ getters
+
+    public String myId() { return myId; }
+    public String myName() { return myName == null || myName.isEmpty() ? "Слушатель" : myName; }
+
+    public void setName(String name) {
+        String n = name == null ? "" : name.trim();
+        if (n.length() > 24) n = n.substring(0, 24);
+        if (n.isEmpty()) return;
+        myName = n;
+        save();
+        lastPresenceKey = "";
+        if (room != null && "host".equals(room.role)) { room.hostName = myName; lastRoomCode = ""; }
+        publishProfile();
+        fireChanged();
+    }
+
+    public synchronized List<Friend> friends() { return new ArrayList<>(friends); }
+
+    public synchronized List<Request> requests() { return new ArrayList<>(requests); }
+
+    public synchronized List<InboxItem> inbox() { return new ArrayList<>(inbox); }
+
+    public synchronized boolean isOutgoing(String id) { return outgoing.contains(id); }
+
+    public synchronized RoomInfo room() {
+        if (room == null) return null;
+        RoomInfo r = new RoomInfo();
+        r.code = room.code; r.hostId = room.hostId; r.hostName = room.hostName; r.role = room.role;
+        return r;
+    }
+
+    public synchronized RoomState roomState() { return roomState; }
+
+    /** Участники моей группы (у хоста — живые, у гостя — из состояния хоста). */
+    public synchronized List<Member> members() {
+        RoomInfo r = room;
+        if (r != null && "guest".equals(r.role) && roomState != null) return new ArrayList<>(roomState.members);
+        return new ArrayList<>(members);
+    }
+
+    public boolean isHost() { RoomInfo r = room; return r != null && "host".equals(r.role); }
+    public boolean isGuest() { RoomInfo r = room; return r != null && "guest".equals(r.role); }
+
+    // ------------------------------------------------------------ friends
+
+    public void addFriend(String rawId) {
+        String id = normalizeId(rawId);
+        if (id.length() != 8) { fireToast("ID друга — 8 символов, например ABCD-EFGH"); return; }
+        if (id.equals(myId)) { fireToast("Это твой собственный ID"); return; }
+        synchronized (this) {
+            for (Friend f : friends) if (f.id.equals(id)) { fireToast("Уже в друзьях"); return; }
+            if (!outgoing.contains(id)) outgoing.add(id);
+        }
+        save();
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "req");
+            o.put("from", myId);
+            o.put("name", myName());
+            publish(PREFIX + "u/" + id + "/in", o.toString(), false);
+            fireToast("Заявка отправлена: " + formatId(id));
+        } catch (Throwable t) {
+            Log.w(TAG, "addFriend: " + t);
+        }
+        fireChanged();
+    }
+
+    public void accept(Request r) {
+        if (r == null) return;
+        synchronized (this) {
+            requests.removeIf(x -> x.id.equals(r.id));
+            boolean have = false;
+            for (Friend f : friends) if (f.id.equals(r.id)) { have = true; f.name = r.name; break; }
+            if (!have) {
+                Friend f = new Friend();
+                f.id = r.id;
+                f.name = r.name;
+                f.addedAt = System.currentTimeMillis();
+                friends.add(f);
+            }
+        }
+        save();
+        subscribePresence(r.id);
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "acc");
+            o.put("from", myId);
+            o.put("name", myName());
+            publish(PREFIX + "u/" + r.id + "/in", o.toString(), false);
+        } catch (Throwable ignored) {}
+        fireToast("Теперь вы друзья: " + (r.name == null || r.name.isEmpty() ? formatId(r.id) : r.name));
+        fireChanged();
+    }
+
+    public void decline(Request r) {
+        if (r == null) return;
+        synchronized (this) { requests.removeIf(x -> x.id.equals(r.id)); }
+        save();
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "decline");
+            o.put("from", myId);
+            publish(PREFIX + "u/" + r.id + "/in", o.toString(), false);
+        } catch (Throwable ignored) {}
+        fireChanged();
+    }
+
+    public void removeFriend(String id) {
+        if (id == null) return;
+        synchronized (this) { friends.removeIf(f -> f.id.equals(id)); }
+        save();
+        if (mqtt != null) {
+            mqtt.unsubscribe(PREFIX + "p/" + id);
+            mqtt.unsubscribe(PREFIX + "prof/" + id);
+        }
+        fireChanged();
+    }
+
+    private void subscribePresence(String id) {
+        if (mqtt != null) {
+            mqtt.subscribe(PREFIX + "p/" + id);
+            mqtt.subscribe(PREFIX + "prof/" + id);
+        }
+    }
+
+    // ------------------------------------------------------------ приватность, профиль и Blend
+
+    public boolean isShowPlaylists() { return sp.getBoolean("priv_playlists", true); }
+    public boolean isShowTaste() { return sp.getBoolean("priv_taste", true); }
+    public boolean isShowNowPlaying() { return sp.getBoolean("priv_now", true); }
+
+    public void setShowPlaylists(boolean v) {
+        sp.edit().putBoolean("priv_playlists", v).apply();
+        publishProfile();
+        fireChanged();
+    }
+
+    public void setShowTaste(boolean v) {
+        sp.edit().putBoolean("priv_taste", v).apply();
+        publishProfile();
+        fireChanged();
+    }
+
+    public void setShowNowPlaying(boolean v) {
+        sp.edit().putBoolean("priv_now", v).apply();
+        lastPresenceKey = "";
+        fireChanged();
+    }
+
+    /** Публикует профиль пользователя (вкусы, публичные плейлисты и треки для Blend) с учётом настроек приватности. */
+    public void publishProfile() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("n", myName());
+            o.put("ts", System.currentTimeMillis());
+            boolean st = isShowTaste();
+            boolean spl = isShowPlaylists();
+            o.put("st", st);
+            o.put("spl", spl);
+            JSONArray ta = new JSONArray();
+            if (st) {
+                for (String a : TasteProfile.topArtistNames(app, 8)) ta.put(a);
+            }
+            o.put("artists", ta);
+            JSONArray pls = new JSONArray();
+            if (spl) {
+                int cnt = 0;
+                for (UserPlaylists.Playlist p : UserPlaylists.getAll(app)) {
+                    if (cnt >= 6) break;
+                    JSONObject po = new JSONObject();
+                    po.put("id", p.id);
+                    po.put("name", p.name);
+                    po.put("blend", p.isBlend);
+                    List<Track> lim = p.tracks.size() > 25 ? new ArrayList<>(p.tracks.subList(0, 25)) : p.tracks;
+                    po.put("tracks", Track.listToJson(lim));
+                    pls.put(po);
+                    cnt++;
+                }
+            }
+            o.put("playlists", pls);
+            // треки для Blend (если вкусы открыты)
+            List<Track> sig = st ? TasteProfile.signatureTracks(app, 20) : new ArrayList<>();
+            o.put("sig", Track.listToJson(sig));
+            publish(PREFIX + "prof/" + myId, o.toString(), true);
+        } catch (Throwable e) {
+            Log.w(TAG, "publishProfile: " + e);
+        }
+    }
+
+    /**
+     * Создаёт Blend-микс («как в Spotify») между тобой и другом:
+     * считает % музыкальной совместимости, ставит общих артистов/треки первыми, чередует ваши треки 50/50.
+     */
+    public UserPlaylists.Playlist buildBlend(Friend f) {
+        if (f == null) return null;
+        List<Track> mine = TasteProfile.signatureTracks(app, 25);
+        List<Track> theirs = new ArrayList<>();
+        if (f.profile != null && !f.profile.signatureTracks.isEmpty()) {
+            theirs.addAll(f.profile.signatureTracks);
+        } else if (f.profile != null) {
+            for (UserPlaylists.Playlist p : f.profile.playlists) theirs.addAll(p.tracks);
+        }
+        if (f.presence != null && f.presence.track != null) {
+            theirs.add(0, f.presence.track);
+        }
+
+        java.util.Set<String> myArtists = new java.util.HashSet<>();
+        for (String a : TasteProfile.topArtistNames(app, 12)) myArtists.add(a.toLowerCase());
+        for (Track t : mine) if (t.artistMain() != null) myArtists.add(t.artistMain().toLowerCase());
+
+        java.util.Set<String> theirArtists = new java.util.HashSet<>();
+        if (f.profile != null) {
+            for (String a : f.profile.topArtists) theirArtists.add(a.toLowerCase());
+        }
+        for (Track t : theirs) if (t.artistMain() != null) theirArtists.add(t.artistMain().toLowerCase());
+
+        int commonArt = 0;
+        for (String a : myArtists) if (theirArtists.contains(a)) commonArt++;
+        int denom = Math.max(1, Math.min(myArtists.size(), theirArtists.size()));
+        int pct = theirArtists.isEmpty() ? 55 : Math.min(99, Math.max(25, 35 + Math.round(65f * commonArt / denom)));
+
+        List<Track> mix = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        // сначала общие треки / треки общих артистов
+        for (Track t : theirs) {
+            if (t == null || t.id == null || seen.contains(t.id)) continue;
+            if (t.artistMain() != null && myArtists.contains(t.artistMain().toLowerCase())) {
+                seen.add(t.id);
+                mix.add(t);
+            }
+        }
+        // чередуем 50/50
+        int i = 0, j = 0;
+        while (mix.size() < 30 && (i < mine.size() || j < theirs.size())) {
+            while (i < mine.size()) {
+                Track t = mine.get(i++);
+                if (t != null && t.id != null && !seen.contains(t.id)) { seen.add(t.id); mix.add(t); break; }
+            }
+            while (j < theirs.size()) {
+                Track t = theirs.get(j++);
+                if (t != null && t.id != null && !seen.contains(t.id)) { seen.add(t.id); mix.add(t); break; }
+            }
+        }
+        if (mix.isEmpty()) return null;
+
+        String fName = (f.name == null || f.name.isEmpty()) ? formatId(f.id) : f.name;
+        UserPlaylists.Playlist pl = new UserPlaylists.Playlist();
+        pl.id = "blend_" + f.id.toLowerCase();
+        pl.name = "Blend: " + myName() + " + " + fName;
+        pl.description = "Совпадение вкусов " + pct + "% · микс для двоих";
+        pl.isBlend = true;
+        pl.blendMatchPct = pct;
+        pl.tracks.addAll(mix);
+        return UserPlaylists.saveOrUpdate(app, pl);
+    }
+
+    // ------------------------------------------------------------ sending
+
+    public boolean sendTrack(String friendId, Track t) {
+        if (friendId == null || t == null || t.id == null || t.id.isEmpty()) return false;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "track");
+            o.put("from", myId);
+            o.put("name", myName());
+            o.put("track", t.toJson());
+            publish(PREFIX + "u/" + friendId + "/in", o.toString(), false);
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "sendTrack: " + e);
+            return false;
+        }
+    }
+
+    public boolean sendPlaylist(String friendId, String name, List<Track> tracks) {
+        if (friendId == null || tracks == null || tracks.isEmpty()) return false;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "playlist");
+            o.put("from", myId);
+            o.put("name", myName());
+            o.put("plName", name == null ? "Плейлист" : name);
+            List<Track> lim = tracks.size() > 100 ? new ArrayList<>(tracks.subList(0, 100)) : tracks;
+            o.put("tracks", Track.listToJson(lim));
+            publish(PREFIX + "u/" + friendId + "/in", o.toString(), false);
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "sendPlaylist: " + e);
+            return false;
+        }
+    }
+
+    /** Пригласить друга в группу. Если группы ещё нет — она создаётся автоматически. */
+    public boolean inviteToGroup(String friendId) {
+        if (friendId == null || friendId.isEmpty()) return false;
+        RoomInfo r = room;
+        if (r != null && "guest".equals(r.role)) {
+            fireToast("Ты уже в группе — выйди из неё, чтобы приглашать друзей");
+            return false;
+        }
+        if (r == null) startGroup();
+        r = room;
+        if (r == null || !"host".equals(r.role)) return false;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "room");
+            o.put("from", myId);
+            o.put("name", myName());
+            o.put("code", r.code);
+            o.put("roomName", groupTitle());
+            publish(PREFIX + "u/" + friendId + "/in", o.toString(), false);
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "inviteToGroup: " + e);
+            return false;
+        }
+    }
+
+    public String groupTitle() { return myName() + " · слушаем вместе"; }
+
+    /** Гость сообщает хосту, что он в группе (join — вход и heartbeat, left — выход). */
+    private void sendJoin(String type) {
+        RoomInfo r = room;
+        if (r == null || !"guest".equals(r.role) || r.hostId.isEmpty()) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", type);
+            o.put("from", myId);
+            o.put("name", myName());
+            o.put("code", r.code);
+            publish(PREFIX + "u/" + r.hostId + "/in", o.toString(), false);
+        } catch (Throwable e) {
+            Log.w(TAG, "sendJoin: " + e);
+        }
+    }
+
+    // ------------------------------------------------------------ group (временная сессия)
+
+    public void startGroup() {
+        RoomInfo r = new RoomInfo();
+        r.code = genCode();
+        r.hostId = myId;
+        r.hostName = myName();
+        r.role = "host";
+        synchronized (this) {
+            room = r;
+            roomState = null;
+            members.clear();
+        }
+        lastRoomCode = "";
+        lastRoomTrackId = "";
+        lastRoomAt = 0;
+        save();
+        PlayerService s = PlayerService.instance;
+        publishRoom(s, s != null ? s.track : null, s != null && s.playing, s != null ? s.positionMs() : 0, System.currentTimeMillis());
+        fireToast("Группа создана — пригласи друзей из списка");
+        fireChanged();
+    }
+
+    /** Войти в группу по приглашению (код приходит от хоста, руками его вводить не нужно). */
+    public void joinGroup(String rawCode, String hostId, String hostName) {
+        String code = normalizeId(rawCode);
+        if (code.length() < 4) { fireToast("Неверное приглашение"); return; }
+        RoomInfo cur = room;
+        if (cur != null) {
+            if ("host".equals(cur.role)) { fireToast("Сначала закрой свою группу"); return; }
+            if (cur.code.equals(code)) { fireToast("Ты уже в этой группе"); return; }
+            leaveGroup(); // выходим из чужой группы, если были в ней
+        }
+        RoomInfo r = new RoomInfo();
+        r.code = code;
+        r.hostId = hostId == null ? "" : hostId;
+        r.hostName = hostName == null ? "" : hostName;
+        r.role = "guest";
+        synchronized (this) {
+            room = r;
+            roomState = null;
+            members.clear();
+        }
+        lastGuestPlayId = "";
+        lastGuestPlayAt = 0;
+        save();
+        if (mqtt != null) mqtt.subscribe(PREFIX + "r/" + code);
+        lastJoinSentAt = System.currentTimeMillis();
+        sendJoin("join");
+        fireToast("Входим в группу…");
+        fireChanged();
+    }
+
+    public void leaveGroup() {
+        RoomInfo r;
+        synchronized (this) { r = room; room = null; roomState = null; members.clear(); }
+        if (r != null) {
+            if ("host".equals(r.role)) {
+                publish(PREFIX + "r/" + r.code, "", true); // очистить retained-состояние — гости выйдут сами
+            } else {
+                if (!r.hostId.isEmpty()) {
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("type", "left");
+                        o.put("from", myId);
+                        o.put("name", myName());
+                        o.put("code", r.code);
+                        publish(PREFIX + "u/" + r.hostId + "/in", o.toString(), false);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "sendLeft: " + e);
+                    }
+                }
+                if (mqtt != null) mqtt.unsubscribe(PREFIX + "r/" + r.code);
+            }
+        }
+        lastRoomCode = "";
+        lastRoomTrackId = "";
+        lastPresenceKey = "";
+        save();
+        fireChanged();
+    }
+
+    private static String genCode() {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < 5; i++) b.append(ALPHABET.charAt(ThreadLocalRandom.current().nextInt(ALPHABET.length())));
+        return b.toString();
+    }
+
+    private String roomCodeNow() {
+        RoomInfo r = room;
+        return r == null ? "" : r.code;
+    }
+
+    public void sendCtl(String act, long pos) {
+        RoomInfo r = room;
+        if (r == null || !"guest".equals(r.role) || r.hostId.isEmpty()) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "ctl");
+            o.put("from", myId);
+            o.put("name", myName());
+            o.put("code", r.code);
+            o.put("act", act);
+            o.put("pos", pos);
+            publish(PREFIX + "u/" + r.hostId + "/in", o.toString(), false);
+        } catch (Throwable e) {
+            Log.w(TAG, "sendCtl: " + e);
+        }
+    }
+
+    // ------------------------------------------------------------ presence / room publish
+
+    private void publish(String topic, String payload, boolean retain) {
+        Mqtt m = mqtt;
+        if (m != null) m.publish(topic, payload, retain);
+    }
+
+    private void publishPresence(Track t, boolean playing, long pos) {
+        try {
+            boolean showNow = isShowNowPlaying();
+            JSONObject o = new JSONObject();
+            o.put("n", myName());
+            o.put("t", (!showNow || t == null) ? JSONObject.NULL : t.toJson());
+            o.put("p", showNow && playing);
+            o.put("pos", showNow ? pos : 0);
+            o.put("ts", System.currentTimeMillis());
+            o.put("room", roomCodeNow());
+            publish(PREFIX + "p/" + myId, o.toString(), true);
+        } catch (Throwable e) {
+            Log.w(TAG, "presence: " + e);
+        }
+    }
+
+    private void publishRoom(PlayerService s, Track t, boolean playing, long pos, long now) {
+        RoomInfo r = room;
+        if (r == null || !"host".equals(r.role)) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("h", myId);
+            o.put("n", myName());
+            o.put("code", r.code);
+            o.put("t", t == null ? JSONObject.NULL : t.toJson());
+            o.put("p", playing);
+            o.put("pos", pos);
+            o.put("ts", now);
+            // Передаём не только текущий трек, но и целую очередь (до 15 следующих треков)
+            if (s != null && s.queue != null && !s.queue.isEmpty()) {
+                List<Track> nextQ = new ArrayList<>();
+                int start = Math.max(0, s.index);
+                for (int i = 0; i < Math.min(15, s.queue.size()); i++) {
+                    nextQ.add(s.queue.get((start + i) % s.queue.size()));
+                }
+                o.put("q", Track.listToJson(nextQ));
+            }
+            JSONArray ma = new JSONArray();
+            List<Member> ms;
+            synchronized (this) { ms = new ArrayList<>(members); }
+            for (Member m : ms) {
+                if (!m.online()) continue;
+                JSONObject mo = new JSONObject();
+                mo.put("id", m.id);
+                mo.put("n", m.name == null ? "" : m.name);
+                ma.put(mo);
+            }
+            o.put("m", ma);
+            publish(PREFIX + "r/" + r.code, o.toString(), true);
+            lastRoomTrackId = t == null ? "" : t.id;
+            lastRoomCode = r.code;
+            lastRoomPlaying = playing;
+            lastRoomPos = pos;
+            lastRoomAt = now;
+        } catch (Throwable e) {
+            Log.w(TAG, "publishRoom: " + e);
+        }
+    }
+
+    /** Вызывается из MainActivity.tick каждые 500 мс. */
+    public void tick(PlayerService s) {
+        if (!started) return;
+        long now = System.currentTimeMillis();
+        Track t = s != null ? s.track : null;
+        boolean playing = s != null && s.playing;
+        long pos = s != null ? s.positionMs() : 0;
+
+        String key = (t == null ? "-" : t.id) + "|" + playing + "|" + roomCodeNow();
+        if (!key.equals(lastPresenceKey) || now - lastPresenceAt > 4000) {
+            lastPresenceKey = key;
+            lastPresenceAt = now;
+            publishPresence(t, playing, pos);
+        }
+
+        RoomInfo r = room;
+        if (r != null && "host".equals(r.role)) {
+            String tid = t == null ? "" : t.id;
+            boolean changed = !tid.equals(lastRoomTrackId) || playing != lastRoomPlaying || !r.code.equals(lastRoomCode);
+            boolean drift = false;
+            if (!changed && playing && lastRoomAt > 0) {
+                long expected = lastRoomPos + (now - lastRoomAt);
+                if (Math.abs(pos - expected) > 1500) drift = true;
+            }
+            if (changed || drift || now - lastRoomAt > 2000) {
+                publishRoom(s, t, playing, pos, now);
+            }
+            // выбывшие участники (закрыли приложение, вышли из группы)
+            boolean pruned = false;
+            synchronized (this) {
+                for (Iterator<Member> it = members.iterator(); it.hasNext();) {
+                    if (!it.next().online()) { it.remove(); pruned = true; }
+                }
+            }
+            if (pruned) fireChanged();
+        } else if (r != null && "guest".equals(r.role)) {
+            if (now - lastJoinSentAt > 10000) {   // heartbeat: хост держит список участников
+                lastJoinSentAt = now;
+                sendJoin("join");
+            }
+            syncGuest(s, t, now);
+        }
+    }
+
+    private void syncGuest(PlayerService s, Track t, long now) {
+        RoomState st = roomState;
+        if (st == null || st.track == null) return;
+        MainActivity a = actRef.get();
+        if (a == null) return;
+        long expected = st.posMs + (st.playing ? Math.max(0, now - st.ts) : 0);
+        long dur = st.track.durationMs > 0 ? st.track.durationMs : (s != null ? s.duration() : 0);
+        if (dur > 0 && expected > dur) expected = dur;
+        boolean sameTrack = s != null && t != null && st.track.id.equals(t.id);
+        if (!sameTrack) {
+            if (st.track.id.equals(lastGuestPlayId) && now - lastGuestPlayAt < 5000) return;
+            lastGuestPlayId = st.track.id;
+            lastGuestPlayAt = now;
+            a.roomPlay(st.track, st.queue, expected, st.playing);
+            return;
+        }
+        if (s.preparing) return;
+        if (st.playing && !s.playing) { a.roomToggle(); return; }
+        if (!st.playing && s.playing) { a.roomToggle(); return; }
+        // догоняем позицию хоста и на паузе тоже (хост перемотал, стоя на паузе)
+        long drift = s.positionMs() - expected;
+        if (Math.abs(drift) > 2500 && now - lastGuestSeekAt > 3500) {
+            lastGuestSeekAt = now;
+            a.roomSeek(expected);
+        }
+    }
+
+    // ------------------------------------------------------------ incoming
+
+    private void handleMessage(String topic, String payload) {
+        if (topic == null) return;
+        try {
+            if (topic.equals(PREFIX + "u/" + myId + "/in")) {
+                handleInbox(payload);
+            } else if (topic.startsWith(PREFIX + "p/")) {
+                String id = topic.substring((PREFIX + "p/").length());
+                handlePresence(id, payload);
+            } else if (topic.startsWith(PREFIX + "prof/")) {
+                String id = topic.substring((PREFIX + "prof/").length());
+                handleProfile(id, payload);
+            } else if (topic.startsWith(PREFIX + "r/")) {
+                String code = topic.substring((PREFIX + "r/").length());
+                handleRoomState(code, payload);
+            } else if (topic.equals(PREFIX + "pc/" + myId + "/status")) {
+                handlePcStatus(payload);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "social msg: " + e);
+        }
+    }
+
+    private void handlePcStatus(String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        PcStatus s = new PcStatus();
+        try {
+            JSONObject o = new JSONObject(payload);
+            s.online = o.optBoolean("online", true);
+            s.playing = o.optBoolean("playing", false);
+            s.uri = o.optString("uri", "");
+            s.title = o.optString("title", "");
+            s.artist = o.optString("artist", "");
+            s.posMs = o.optLong("pos", 0);
+            s.ts = o.optLong("ts", 0);
+            s.receivedAt = System.currentTimeMillis();
+        } catch (Throwable e) {
+            return;
+        }
+        pcStatus = s;
+        fireChanged();
+    }
+
+    private void handlePresence(String id, String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        Presence p = new Presence();
+        try {
+            JSONObject o = new JSONObject(payload);
+            p.name = o.optString("n", "");
+            JSONObject tj = o.optJSONObject("t");
+            if (tj != null) p.track = Track.fromJson(tj);
+            p.playing = o.optBoolean("p", false);
+            p.posMs = o.optLong("pos", 0);
+            p.ts = o.optLong("ts", 0);
+            p.room = o.optString("room", "");
+            p.receivedAt = System.currentTimeMillis();
+        } catch (Throwable e) {
+            return;
+        }
+        boolean changed = false;
+        synchronized (this) {
+            for (Friend f : friends) {
+                if (f.id.equals(id)) {
+                    f.presence = p;
+                    if (p.name != null && !p.name.isEmpty() && !p.name.equals(f.name)) { f.name = p.name; changed = true; }
+                    break;
+                }
+            }
+        }
+        if (changed) save();
+        fireChanged();
+    }
+
+    private void handleProfile(String id, String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        FriendProfile fp = new FriendProfile();
+        try {
+            JSONObject o = new JSONObject(payload);
+            fp.name = o.optString("n", "");
+            fp.updatedAt = o.optLong("ts", 0);
+            fp.showTaste = o.optBoolean("st", true);
+            fp.showPlaylists = o.optBoolean("spl", true);
+            JSONArray ta = o.optJSONArray("artists");
+            if (ta != null) {
+                for (int i = 0; i < ta.length(); i++) {
+                    String s = ta.optString(i, "");
+                    if (!s.isEmpty()) fp.topArtists.add(s);
+                }
+            }
+            JSONArray pls = o.optJSONArray("playlists");
+            if (pls != null) {
+                for (int i = 0; i < pls.length(); i++) {
+                    JSONObject po = pls.optJSONObject(i);
+                    if (po == null) continue;
+                    UserPlaylists.Playlist pl = UserPlaylists.Playlist.fromJson(po);
+                    fp.playlists.add(pl);
+                }
+            }
+            JSONArray sig = o.optJSONArray("sig");
+            if (sig != null) fp.signatureTracks.addAll(Track.listFromJson(sig));
+        } catch (Throwable e) {
+            return;
+        }
+        synchronized (this) {
+            for (Friend f : friends) {
+                if (f.id.equals(id)) {
+                    f.profile = fp;
+                    break;
+                }
+            }
+        }
+        fireChanged();
+    }
+
+    private void handleRoomState(String code, String payload) {
+        RoomInfo r = room;
+        if (r == null || !"guest".equals(r.role) || !r.code.equals(code)) return;
+        if (payload == null || payload.isEmpty()) {
+            // хост закрыл группу (очистил retained-состояние) — выходим
+            synchronized (this) { roomState = null; }
+            leaveGroup();
+            fireToast("Хост закрыл группу");
+            return;
+        }
+        RoomState st = new RoomState();
+        try {
+            JSONObject o = new JSONObject(payload);
+            st.hostId = o.optString("h", "");
+            st.hostName = o.optString("n", "");
+            st.code = o.optString("code", code);
+            JSONObject tj = o.optJSONObject("t");
+            if (tj != null) st.track = Track.fromJson(tj);
+            st.playing = o.optBoolean("p", false);
+            st.posMs = o.optLong("pos", 0);
+            st.ts = o.optLong("ts", System.currentTimeMillis());
+            st.receivedAt = System.currentTimeMillis();
+            JSONArray qa = o.optJSONArray("q");
+            if (qa != null) st.queue = Track.listFromJson(qa);
+            JSONArray ma = o.optJSONArray("m");
+            if (ma != null) {
+                for (int i = 0; i < ma.length(); i++) {
+                    JSONObject mo = ma.optJSONObject(i);
+                    if (mo == null) continue;
+                    Member m = new Member();
+                    m.id = mo.optString("id", "");
+                    m.name = mo.optString("n", "");
+                    m.lastSeen = st.receivedAt;
+                    if (!m.id.isEmpty() && !m.id.equals(myId)) st.members.add(m);
+                }
+            }
+        } catch (Throwable e) {
+            return;
+        }
+        boolean sendInitialJoin = false;
+        synchronized (this) {
+            if (room == null || !"guest".equals(room.role) || !code.equals(room.code)) return;
+            roomState = st;
+            String prevHost = room.hostId == null ? "" : room.hostId;
+            if (st.hostId != null && !st.hostId.isEmpty()) {
+                room.hostId = st.hostId;
+                if (prevHost.isEmpty()) sendInitialJoin = true;
+            }
+            if (st.hostName != null && !st.hostName.isEmpty()) room.hostName = st.hostName;
+        }
+        if (sendInitialJoin) {
+            lastJoinSentAt = System.currentTimeMillis();
+            sendJoin("join");
+        }
+        fireChanged();
+    }
+
+    private void handleInbox(String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        JSONObject o;
+        try { o = new JSONObject(payload); } catch (Throwable e) { return; }
+        String type = o.optString("type", "");
+        String from = o.optString("from", "");
+        String fromName = o.optString("name", "");
+        if (from.isEmpty() || from.equals(myId)) return;
+        switch (type) {
+            case "req": {
+                boolean already = false;
+                synchronized (this) {
+                    for (Friend f : friends) if (f.id.equals(from)) { already = true; break; }
+                    if (!already) {
+                        boolean dup = false;
+                        for (Request r : requests) if (r.id.equals(from)) { r.name = fromName; r.ts = System.currentTimeMillis(); dup = true; break; }
+                        if (!dup) {
+                            Request r = new Request();
+                            r.id = from; r.name = fromName; r.ts = System.currentTimeMillis();
+                            requests.add(0, r);
+                        }
+                    }
+                }
+                if (already) {
+                    // уже друзья — подтверждаем, чтобы у собеседника закрылась заявка
+                    try {
+                        JSONObject a = new JSONObject();
+                        a.put("type", "acc"); a.put("from", myId); a.put("name", myName());
+                        publish(PREFIX + "u/" + from + "/in", a.toString(), false);
+                    } catch (Throwable ignored) {}
+                } else {
+                    save();
+                    String who = fromName.isEmpty() ? formatId(from) : fromName;
+                    fireToast("Заявка в друзья: " + who);
+                    notifySocial("Заявка в друзья", who + " хочет добавить тебя в друзья");
+                }
+                fireChanged();
+                break;
+            }
+            case "acc": {
+                boolean added = false;
+                synchronized (this) {
+                    outgoing.remove(from);
+                    boolean have = false;
+                    for (Friend f : friends) if (f.id.equals(from)) { have = true; if (fromName != null && !fromName.isEmpty()) f.name = fromName; break; }
+                    if (!have) {
+                        Friend f = new Friend();
+                        f.id = from;
+                        f.name = fromName;
+                        f.addedAt = System.currentTimeMillis();
+                        friends.add(f);
+                        added = true;
+                    }
+                }
+                save();
+                subscribePresence(from);
+                fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " принял(а) заявку — теперь вы друзья");
+                if (added) fireChanged();
+                break;
+            }
+            case "decline": {
+                synchronized (this) { outgoing.remove(from); }
+                save();
+                fireChanged();
+                break;
+            }
+            case "track": {
+                JSONObject tj = o.optJSONObject("track");
+                if (tj == null) return;
+                Track t = Track.fromJson(tj);
+                if (t.id.isEmpty()) return;
+                InboxItem it = new InboxItem();
+                it.id = "i" + System.currentTimeMillis() + ThreadLocalRandom.current().nextInt(1000);
+                it.kind = "track";
+                it.from = from;
+                it.fromName = fromName;
+                it.ts = System.currentTimeMillis();
+                it.track = t;
+                addInbox(it);
+                Store.addShared(app, Collections.singletonList(t));
+                DeviceSync.get(app).kick();
+                fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " прислал трек: " + t.title);
+                break;
+            }
+            case "playlist": {
+                JSONArray ta = o.optJSONArray("tracks");
+                List<Track> tracks = Track.listFromJson(ta);
+                if (tracks.isEmpty()) return;
+                InboxItem it = new InboxItem();
+                it.id = "i" + System.currentTimeMillis() + ThreadLocalRandom.current().nextInt(1000);
+                it.kind = "playlist";
+                it.from = from;
+                it.fromName = fromName;
+                it.ts = System.currentTimeMillis();
+                it.name = o.optString("plName", "Плейлист");
+                it.tracks = tracks;
+                addInbox(it);
+                Store.addShared(app, tracks);
+                DeviceSync.get(app).kick();
+                fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " прислал плейлист «" + it.name + "» (" + tracks.size() + ")");
+                break;
+            }
+            case "room": {
+                String rCode = o.optString("code", "");
+                if (rCode.isEmpty()) return;
+                InboxItem it = new InboxItem();
+                it.id = "i" + System.currentTimeMillis() + ThreadLocalRandom.current().nextInt(1000);
+                String who = fromName.isEmpty() ? formatId(from) : fromName;
+                notifySocial("Совместное прослушивание", who + " зовёт тебя слушать музыку вместе");
+                it.kind = "room";
+                it.from = from;
+                it.fromName = fromName;
+                it.ts = System.currentTimeMillis();
+                it.roomCode = rCode;
+                it.hostId = from;
+                it.name = o.optString("roomName", "Слушаем вместе");
+                addInbox(it);
+                fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " приглашает в группу");
+                break;
+            }
+            case "join": {
+                RoomInfo r = room;
+                if (r == null || !"host".equals(r.role)) return;
+                if (!r.code.equals(o.optString("code", ""))) return;
+                boolean isNew = false;
+                synchronized (this) {
+                    Member g = null;
+                    for (Member x : members) if (x.id.equals(from)) { g = x; break; }
+                    if (g == null) { g = new Member(); g.id = from; members.add(g); isNew = true; }
+                    g.name = fromName == null ? "" : fromName;
+                    g.lastSeen = System.currentTimeMillis();
+                }
+                if (isNew) fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " в группе");
+                lastRoomAt = 0; // сразу публикуем обновлённый состав
+                fireChanged();
+                break;
+            }
+            case "left": {
+                RoomInfo r = room;
+                if (r == null || !"host".equals(r.role)) return;
+                if (!r.code.equals(o.optString("code", ""))) return;
+                boolean removed = false;
+                synchronized (this) { removed = members.removeIf(x -> x.id.equals(from)); }
+                if (removed) {
+                    lastRoomAt = 0;
+                    fireChanged();
+                }
+                break;
+            }
+            case "ctl": {
+                RoomInfo r = room;
+                if (r == null || !"host".equals(r.role)) return;
+                String code = o.optString("code", "");
+                if (!r.code.equals(code)) return;
+                String act = o.optString("act", "");
+                final long pos = o.optLong("pos", 0);
+                main.post(() -> {
+                    MainActivity a = actRef.get();
+                    if (a == null) return;
+                    switch (act) {
+                        case "toggle": a.roomToggle(); break;
+                        case "next": a.roomNext(); break;
+                        case "prev": a.roomPrev(); break;
+                        case "seek": a.roomSeek(pos); break;
+                    }
+                });
+                break;
+            }
+        }
+    }
+
+    private void addInbox(InboxItem it) {
+        synchronized (this) {
+            inbox.add(0, it);
+            while (inbox.size() > MAX_INBOX) inbox.remove(inbox.size() - 1);
+        }
+        save();
+        fireChanged();
+    }
+
+    public void removeInboxItem(String id) {
+        if (id == null) return;
+        synchronized (this) { inbox.removeIf(x -> id.equals(x.id)); }
+        save();
+        fireChanged();
+    }
+
+    public void clearInbox() {
+        synchronized (this) { inbox.clear(); }
+        save();
+        fireChanged();
+    }
+
+    /** Создаёт (если ещё нет) сессию совместного прослушивания и возвращает ссылку-приглашение. */
+    public String createInviteLink() {
+        RoomInfo r = room;
+        if (r == null || !"host".equals(r.role)) {
+            startGroup();
+            r = room;
+        }
+        return r == null ? "" : ("spicyplayer://join/" + r.code);
+    }
+
+    /** Подключиться к совместному прослушиванию по коду из ссылки spicyplayer://join/<CODE>. */
+    public void joinByCode(String rawCode) {
+        if (rawCode == null) return;
+        String code = normalizeId(rawCode);
+        if (code.length() < 4) return;
+        RoomInfo cur = room;
+        if (cur != null) {
+            if ("guest".equals(cur.role) && code.equals(cur.code)) {
+                fireToast("Ты уже в этой группе");
+                return;
+            }
+            leaveGroup();
+        }
+        RoomInfo ri = new RoomInfo();
+        ri.code = code;
+        ri.role = "guest";
+        synchronized (this) {
+            room = ri;
+            roomState = null;
+            members.clear();
+        }
+        lastGuestPlayId = "";
+        lastGuestPlayAt = 0;
+        if (mqtt != null) mqtt.subscribe(PREFIX + "r/" + code);
+        lastJoinSentAt = 0;
+        save();
+        fireChanged();
+    }
+
+    /** Системное Android-уведомление о приглашении слушать вместе или заявке в друзья. */
+    private void notifySocial(String title, String body) {
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String chId = "spicy_social";
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                android.app.NotificationChannel ch = new android.app.NotificationChannel(
+                        chId, "Друзья и приглашения", android.app.NotificationManager.IMPORTANCE_HIGH);
+                nm.createNotificationChannel(ch);
+            }
+            android.content.Intent open = new android.content.Intent(app, MainActivity.class);
+            open.setFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(app, 77, open,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+            android.app.Notification.Builder nb = android.os.Build.VERSION.SDK_INT >= 26
+                    ? new android.app.Notification.Builder(app, chId)
+                    : new android.app.Notification.Builder(app);
+            nb.setSmallIcon(R.drawable.sp_ic_people)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            nm.notify((int) (System.currentTimeMillis() & 0x7FFF), nb.build());
+        } catch (Throwable e) {
+            Log.w(TAG, "notifySocial: " + e);
+        }
+    }
+}

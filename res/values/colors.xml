@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Spotify Encore dark theme tokens, extracted from Spotify 9.1.80.2221 (res/values/colors.xml) -->
+    <color name="sp_bg">#ff121212</color>
+    <color name="sp_elevated">#ff181818</color>
+    <color name="sp_card">#ff242424</color>
+    <color name="sp_text">#ffffffff</color>
+    <color name="sp_subdued">#ffb3b3b3</color>
+    <color name="sp_green">#ff1ed760</color>
+    <color name="sp_black">#ff000000</color>
+</resources>

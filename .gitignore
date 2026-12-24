@@ -1,0 +1,15 @@
+keys/
+build/
+dist/
+docs/screenshots/
+docs/AGENT_COORD.md
+docs/SPICY_LYRICS_KEY.md
+docs/DEVLOG.md
+*.apk
+*.p12
+*.jks
+*.keystore
+token.txt
+connect_log.txt
+connect_state.txt
+debug_connect.flag
