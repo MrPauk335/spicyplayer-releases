@@ -38,11 +38,12 @@ public final class Store {
     }
 
     public static boolean toggleLiked(Context c, Track t) {
-        if (t == null) return false;
+        if (t == null || t.id == null || t.id.isEmpty()) return false;
         List<Track> liked = getLiked(c);
         boolean removed = false;
         for (int i = liked.size() - 1; i >= 0; i--) {
-            if (liked.get(i).id.equals(t.id)) {
+            Track cur = liked.get(i);
+            if (cur != null && t.id.equals(cur.id)) {
                 liked.remove(i);
                 removed = true;
             }
@@ -54,10 +55,11 @@ public final class Store {
     }
 
     public static void addRecent(Context c, Track t) {
-        if (t == null || t.id.isEmpty()) return;
+        if (t == null || t.id == null || t.id.isEmpty()) return;
         List<Track> recent = getRecent(c);
         for (int i = recent.size() - 1; i >= 0; i--) {
-            if (recent.get(i).id.equals(t.id)) recent.remove(i);
+            Track cur = recent.get(i);
+            if (cur != null && t.id.equals(cur.id)) recent.remove(i);
         }
         recent.add(0, t);
         while (recent.size() > 30) recent.remove(recent.size() - 1);
@@ -79,7 +81,8 @@ public final class Store {
             if (t == null || t.id == null || t.id.isEmpty()) continue;
             boolean dup = false;
             for (int i = shared.size() - 1; i >= 0; i--) {
-                if (shared.get(i).id.equals(t.id)) { shared.remove(i); dup = true; }
+                Track cur = shared.get(i);
+                if (cur != null && t.id.equals(cur.id)) { shared.remove(i); dup = true; }
             }
             shared.add(0, t);
             if (!dup) changed = true;

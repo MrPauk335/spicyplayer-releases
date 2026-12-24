@@ -71,7 +71,7 @@ final class SearchScreen {
         LinearLayout box = new LinearLayout(a);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setBackground(UiKit.gd(a, UiKit.CARD, 21f));
+        box.setBackground(UiKit.gd(a, UiKit.CARD, ThemeEngine.current().chipRadiusDp));
         box.setPadding(a.dp(14), 0, a.dp(10), 0);
 
         box.addView(UiKit.icon(a, R.drawable.encore_icon_search, UiKit.SUB, 19));
@@ -201,7 +201,7 @@ final class SearchScreen {
                 if (idx >= GENRES.length) break;
                 final String g = GENRES[idx];
                 TextView cell = UiKit.tv(a, g, 16f, Color.WHITE, Fonts.titleBold());
-                cell.setBackground(UiKit.gd(a, GENRE_COLORS[idx % GENRE_COLORS.length], 8f));
+                cell.setBackground(UiKit.gd(a, GENRE_COLORS[idx % GENRE_COLORS.length], ThemeEngine.current().cardRadiusDp));
                 cell.setPadding(a.dp(14), a.dp(16), a.dp(10), a.dp(16));
                 cell.setSingleLine(true);
                 cell.setEllipsize(TextUtils.TruncateAt.END);
@@ -244,11 +244,9 @@ final class SearchScreen {
             // Без входа в Spotify поиск всё равно работает через публичный каталог Deezer (ПК и Spotify не нужны!)
             resultsBox.addView(centerMsg("Ищем…", UiKit.SUB));
             new Thread(() -> {
-                final List<Track> dz = Recs.searchDeezer(q, 20);
+                final SpotifyApi.Results r = Recs.searchFullDeezer(q);
                 a.runOnUiThread(() -> {
                     if (gen != searchGen) return;
-                    SpotifyApi.Results r = new SpotifyApi.Results();
-                    r.tracks.addAll(dz);
                     renderResults(r, q);
                 });
             }, "sp-dz-search").start();
@@ -377,14 +375,30 @@ final class SearchScreen {
             for (final SpotifyApi.Item al : r.albums) {
                 final List<Track> known = new ArrayList<>();
                 for (Track t : r.tracks) if (al.title.equalsIgnoreCase(t.album == null ? "" : t.album)) known.add(t);
-                resultsBox.addView(itemRow(al, false, v -> a.openAlbumPage(al.title, al.subtitle.replace("Альбом · ", ""), al.art, known, al.uri)));
+                resultsBox.addView(itemRow(al, false, v -> {
+                    String albArt = al.subtitle == null ? ""
+                            : (al.subtitle.startsWith("Альбом · ") ? al.subtitle.substring("Альбом · ".length())
+                            : ("Альбом".equals(al.subtitle) ? "" : al.subtitle));
+                    a.openAlbumPage(al.title, albArt, al.art, known, al.uri);
+                }));
             }
             resultsBox.addView(UiKit.spacer(a, 16));
         }
         if (!r.playlists.isEmpty()) {
             resultsBox.addView(sectionTitle("Плейлисты"));
             for (final SpotifyApi.Item pl : r.playlists) {
-                resultsBox.addView(itemRow(pl, false, v -> startSearch(pl.title)));
+                resultsBox.addView(itemRow(pl, false, v -> {
+                    if (pl.uri != null && pl.uri.startsWith("spotify:playlist:")) {
+                        SpotifySync.Entity e = new SpotifySync.Entity();
+                        e.kind = "playlist";
+                        e.uri = pl.uri;
+                        e.name = pl.title;
+                        e.art = pl.art;
+                        a.openSpotifyPlaylist(e);
+                    } else {
+                        startSearch(pl.title);
+                    }
+                }));
             }
         }
     }

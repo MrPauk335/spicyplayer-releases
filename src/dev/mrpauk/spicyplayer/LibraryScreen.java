@@ -95,13 +95,7 @@ final class LibraryScreen {
         actions.addView(btnExp, al3);
 
         autoDlBtn = UiKit.chip(a, "", false, 12.5f);
-        autoDlBtn.setOnClickListener(v -> {
-            DeviceSync ds = DeviceSync.get(a);
-            boolean next = !ds.isAutoDownloadEnabled();
-            ds.setAutoDownloadEnabled(next);
-            a.toast(next ? "Автоскачка включена" : "Автоскачка выключена — треки стримятся");
-            refresh();
-        });
+        autoDlBtn.setOnClickListener(v -> a.openAutoDownloadDialog(this::refresh));
         actions.addView(autoDlBtn);
         actScroll.addView(actions);
         col.addView(actScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -151,7 +145,7 @@ final class LibraryScreen {
         lp.setMargins(0, 0, a.dp(12), 0);
         card.setLayoutParams(lp);
         LinearLayout cover = new LinearLayout(a);
-        cover.setBackground(UiKit.gd(a, color, 8f));
+        cover.setBackground(UiKit.gd(a, color, Math.min(ThemeEngine.current().coverRadiusDp, 14f)));
         cover.setGravity(Gravity.BOTTOM | Gravity.START);
         cover.setPadding(a.dp(12), a.dp(12), a.dp(12), a.dp(12));
         ImageView ic = UiKit.icon(a, iconRes, Color.WHITE, 28);
@@ -221,7 +215,7 @@ final class LibraryScreen {
             LinearLayout row = new LinearLayout(a);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(UiKit.gd(a, UiKit.CARD, 8f));
+            row.setBackground(UiKit.gd(a, UiKit.CARD, ThemeEngine.current().cardRadiusDp));
             row.setPadding(a.dp(12), a.dp(9), a.dp(10), a.dp(9));
             row.setClickable(true);
             row.setOnClickListener(v -> a.openUserPlaylist(p));
@@ -245,10 +239,6 @@ final class LibraryScreen {
     }
 
     private static String trackWord(int n) {
-        int m100 = n % 100, m10 = n % 10;
-        if (m100 >= 11 && m100 <= 14) return "треков";
-        if (m10 == 1) return "трек";
-        if (m10 >= 2 && m10 <= 4) return "трека";
-        return "треков";
+        return UiKit.tracksWord(n);
     }
 }

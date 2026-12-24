@@ -32,7 +32,12 @@ final class SettingsScreen {
     private int curTab = 0;
 
     SettingsScreen(MainActivity a) {
+        this(a, 0);
+    }
+
+    SettingsScreen(MainActivity a, int initialTab) {
         this.a = a;
+        if (initialTab >= 0 && initialTab < tabs.length) curTab = initialTab;
         LinearLayout page = new LinearLayout(a);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(UiKit.BG);
@@ -53,12 +58,8 @@ final class SettingsScreen {
         String[] names = { "Магазин", "Конструктор UI", "Друзья", "Система" };
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
-            tabs[i] = UiKit.chip(a, names[i], i == 0, 13f);
-            tabs[i].setOnClickListener(v -> {
-                curTab = idx;
-                for (int k = 0; k < tabs.length; k++) UiKit.styleChip(tabs[k], k == idx);
-                refresh();
-            });
+            tabs[i] = UiKit.chip(a, names[i], i == curTab, 13f);
+            tabs[i].setOnClickListener(v -> showTab(idx));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, a.dp(8), 0);
             tabRow.addView(tabs[i], lp);
@@ -74,6 +75,17 @@ final class SettingsScreen {
         sv.addView(body);
         page.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         view = page;
+        refresh();
+    }
+
+    int getCurTab() {
+        return curTab;
+    }
+
+    void showTab(int idx) {
+        if (idx < 0 || idx >= tabs.length) return;
+        curTab = idx;
+        for (int k = 0; k < tabs.length; k++) UiKit.styleChip(tabs[k], k == idx);
         refresh();
     }
 
@@ -121,7 +133,7 @@ final class SettingsScreen {
             col.setOrientation(LinearLayout.VERTICAL);
             col.setPadding(a.dp(10), 0, a.dp(8), 0);
             col.addView(UiKit.tv(a, t.name + (active ? "  ✓" : ""), 14.5f, active ? UiKit.GREEN : UiKit.TEXT, Fonts.uiBold()));
-            TextView meta = UiKit.tv(a, t.playerStyle + " · " + t.navStyle + " · " + t.miniPlayerStyle, 11f, UiKit.GREEN, Fonts.uiRegular());
+            TextView meta = UiKit.tv(a, playerStyleRu(t.playerStyle) + " · " + navStyleRu(t.navStyle) + " · " + miniStyleRu(t.miniPlayerStyle), 11f, UiKit.GREEN, Fonts.uiRegular());
             meta.setPadding(0, a.dp(2), 0, 0);
             col.addView(meta);
             TextView d = UiKit.tv(a, t.description, 11.5f, UiKit.SUB, Fonts.uiRegular());
@@ -246,25 +258,33 @@ final class SettingsScreen {
             c4.addView(row);
         }
         body.addView(c4, cardLp());
+
+        if (ThemeEngine.hasOverrides(a)) {
+            LinearLayout resetCard = card();
+            resetCard.addView(sectionTitle("СБРОС КОНСТРУКТОРА"));
+            TextView rh = UiKit.tv(a, "Сейчас активны ручные настройки поверх темы «" + cur.name + "».", 12f, UiKit.SUB, Fonts.uiRegular());
+            rh.setPadding(0, a.dp(4), 0, a.dp(10));
+            resetCard.addView(rh);
+            resetCard.addView(pillBtn("Сбросить к макету темы", UiKit.WHITE12, UiKit.TEXT, () -> {
+                ThemeEngine.clearOverrides(a);
+                a.toast("Макет сброшен к теме «" + ThemeEngine.current().name + "»");
+                a.recreate();
+            }));
+            body.addView(resetCard, cardLp());
+        }
     }
 
     private void addOptionRow(LinearLayout parent, String[] values, String[] labels, String current,
                               final java.util.function.Consumer<String> onPick) {
-        HorizontalScrollView hsv = new HorizontalScrollView(a);
-        hsv.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = new LinearLayout(a);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        FlowLayout row = new FlowLayout(a, a.dp(8), a.dp(8));
         row.setPadding(0, a.dp(10), 0, 0);
         for (int i = 0; i < values.length; i++) {
             final String v = values[i];
             boolean act = v.equals(current);
             TextView b = pillBtn(labels[i], act ? UiKit.GREEN : UiKit.WHITE12, act ? UiKit.ACCENT_TEXT : UiKit.TEXT, () -> onPick.accept(v));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, a.dp(8), 0);
-            row.addView(b, lp);
+            row.addView(b);
         }
-        hsv.addView(row);
-        parent.addView(hsv);
+        parent.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void toggleHomeModule(String mod, boolean enable) {
@@ -351,31 +371,37 @@ final class SettingsScreen {
         c1.addView(sectionTitle("ВОСПРОИЗВЕДЕНИЕ И ОФФЛАЙН"));
         DeviceSync ds = DeviceSync.get(a);
         boolean auto = ds.isAutoDownloadEnabled();
-        int count = LocalLibrary.count(a);
+        int libLocal = a.localTracks().size();
+        int diskLocal = LocalLibrary.count(a);
         long mb = dirSizeMb(LocalLibrary.dir(a));
         int lim = ds.getMaxMb();
-        TextView info = UiKit.tv(a, "На устройстве: " + count + " треков (" + mb + " МБ · лимит " + lim + " МБ).\nПолные треки стримятся напрямую, редко слушаемые можно очистить в 1 тап.", 12.5f, UiKit.SUB, Fonts.uiRegular());
+        String countText = libLocal + " " + UiKit.tracksWord(libLocal);
+        if (diskLocal > libLocal) countText += " (+" + (diskLocal - libLocal) + " в кэше)";
+        boolean askDl = ds.isAskBeforeDownload();
+        TextView info = UiKit.tv(a, "На устройстве: " + countText + " (" + mb + " МБ · лимит " + lim + " МБ).\nИсточник автоскачки: " + ds.scopeLabel() + ".\nТреки не из плейлистов/рекомендаций не скачиваются автоматически.", 12.5f, UiKit.SUB, Fonts.uiRegular());
         info.setPadding(0, a.dp(6), 0, a.dp(10));
         c1.addView(info);
-        HorizontalScrollView r1s = new HorizontalScrollView(a);
-        r1s.setHorizontalScrollBarEnabled(false);
-        LinearLayout r1 = new LinearLayout(a);
-        r1.setOrientation(LinearLayout.HORIZONTAL);
-        r1.addView(pillBtn("Очистить редкие", UiKit.GREEN, UiKit.ACCENT_TEXT, () -> {
+        FlowLayout r1 = new FlowLayout(a, a.dp(8), a.dp(8));
+        r1.addView(pillBtn("Очистить лишние", UiKit.GREEN, UiKit.ACCENT_TEXT, () -> {
+            int[] res = ds.cleanupNonPreferred();
+            a.toast(res[0] > 0
+                    ? ("Удалено лишних: " + res[0] + " " + UiKit.tracksWord(res[0]) + " (" + res[1] + " МБ)")
+                    : "Все скачанные треки из плейлистов и рекомендаций");
+            refresh();
+        }));
+        r1.addView(pillBtn("Очистить редкие", UiKit.WHITE12, UiKit.TEXT, () -> {
             long freed = ds.cleanupRarelyPlayed();
             a.toast(freed > 0 ? ("Освобождено " + freed + " МБ") : "Все скачанные треки в недавних/лайках");
             refresh();
         }));
-        LinearLayout.LayoutParams lp0 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp0.setMargins(a.dp(8), 0, 0, 0);
         r1.addView(pillBtn(auto ? "Автоскачка: Вкл" : "Автоскачка: Выкл",
                 auto ? UiKit.GREEN : UiKit.WHITE12, auto ? UiKit.ACCENT_TEXT : UiKit.TEXT,
-                () -> { ds.setAutoDownloadEnabled(!auto); refresh(); }), lp0);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(a.dp(8), 0, 0, 0);
-        r1.addView(pillBtn("В Music (AIMP)", UiKit.WHITE12, UiKit.TEXT, this::exportAllToMusic), lp);
-        r1s.addView(r1);
-        c1.addView(r1s);
+                () -> a.openAutoDownloadDialog(this::refresh)));
+        r1.addView(pillBtn(askDl ? "Спрашивать: Вкл" : "Спрашивать: Выкл",
+                askDl ? UiKit.GREEN : UiKit.WHITE12, askDl ? UiKit.ACCENT_TEXT : UiKit.TEXT,
+                () -> { ds.setAskBeforeDownload(!askDl); refresh(); }));
+        r1.addView(pillBtn("В Music (AIMP)", UiKit.WHITE12, UiKit.TEXT, this::exportAllToMusic));
+        c1.addView(r1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         addOptionRow(c1, new String[]{"256", "512", "1024"},
                 new String[]{"Лимит 256 МБ", "Лимит 512 МБ", "Лимит 1 ГБ"},
                 String.valueOf(lim), val -> {
@@ -421,6 +447,18 @@ final class SettingsScreen {
         }), lpu);
         cUpd.addView(ru);
         body.addView(cUpd, cardLp());
+
+        // Перенос профиля на другое устройство (бэкап)
+        LinearLayout cBak = card();
+        cBak.addView(sectionTitle("ПЕРЕНОС ПРОФИЛЯ (БЭКАП)"));
+        TextView bInfo = UiKit.tv(a, "Сохраняет твой ID, друзей, аватарку, лайки, недавние и все плейлисты в один JSON-файл. Кинь его себе в Telegram/Drive — на новом телефоне всё восстановится за секунду.", 12.5f, UiKit.SUB, Fonts.uiRegular());
+        bInfo.setPadding(0, a.dp(6), 0, a.dp(10));
+        cBak.addView(bInfo);
+        FlowLayout rb = new FlowLayout(a, a.dp(8), a.dp(8));
+        rb.addView(pillBtn("Сохранить бэкап", UiKit.GREEN, UiKit.ACCENT_TEXT, a::exportBackup));
+        rb.addView(pillBtn("Восстановить из файла", UiKit.WHITE12, UiKit.TEXT, a::pickBackupFile));
+        cBak.addView(rb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(cBak, cardLp());
 
         // Spotify (необязательно)
         LinearLayout c3 = card();
@@ -530,12 +568,12 @@ final class SettingsScreen {
     private void exportAllToMusic() {
         final List<Track> loc = a.localTracks();
         if (loc.isEmpty()) { a.toast("Нет скачанных треков"); return; }
-        a.toast("Экспортирую " + loc.size() + " треков в Music/SpicyPlayer…");
+        a.toast("Экспортирую " + loc.size() + " " + UiKit.tracksWord(loc.size()) + " в Music/SpicyPlayer…");
         new Thread(() -> {
             int ok = 0;
             for (Track t : loc) if (LocalLibrary.exportToPublicMusic(a, t)) ok++;
             final int n = ok;
-            a.runOnUiThread(() -> a.toast("Готово: " + n + " треков в Music/SpicyPlayer (видно в AIMP)"));
+            a.runOnUiThread(() -> a.toast("Готово: " + n + " " + UiKit.tracksWord(n) + " в Music/SpicyPlayer (видно в AIMP)"));
         }, "sp-export-all").start();
     }
 
@@ -569,6 +607,25 @@ final class SettingsScreen {
         t.setClickable(true);
         t.setOnClickListener(v -> click.run());
         return t;
+    }
+
+    private static String playerStyleRu(String s) {
+        if ("fullbleed".equals(s)) return "Full-Bleed";
+        if ("vinyl".equals(s)) return "Винил";
+        if ("minimal".equals(s)) return "Минимализм";
+        return "Классика";
+    }
+
+    private static String navStyleRu(String s) {
+        if ("pill".equals(s)) return "Капсула";
+        if ("icons_only".equals(s)) return "Только иконки";
+        return "Нижний бар";
+    }
+
+    private static String miniStyleRu(String s) {
+        if ("docked".equals(s)) return "Во всю ширину";
+        if ("compact".equals(s)) return "Компактный";
+        return "Плавающий";
     }
 
     private static long dirSizeMb(File dir) {

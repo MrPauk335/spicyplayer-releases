@@ -26,6 +26,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -46,6 +47,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
 
     public static final String ACTION_PLAY = "dev.mrpauk.spicyplayer.action.PLAY";
     public static final String ACTION_TOGGLE = "dev.mrpauk.spicyplayer.action.TOGGLE";
+    public static final String ACTION_SET_PLAYING = "dev.mrpauk.spicyplayer.action.SET_PLAYING";
     public static final String ACTION_NEXT = "dev.mrpauk.spicyplayer.action.NEXT";
     public static final String ACTION_PREV = "dev.mrpauk.spicyplayer.action.PREV";
     public static final String ACTION_SEEK = "dev.mrpauk.spicyplayer.action.SEEK";
@@ -79,6 +81,10 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     private int playToken = 0;
     private boolean foregroundStarted = false;
     private int noPreviewStreak = 0;
+    private int nextShuffledIdx = -1;
+    private final ArrayDeque<Track> history = new ArrayDeque<>();
+    private int lastNavDir = 1; // +1 = вперёд, -1 = назад (чтобы при ошибке стрима после «Назад» не прыгало вперёд)
+    private boolean retriedStream = false;
     private long pendingSeekMs = 0;
     private boolean pendingStartPaused = false;
     private String lastNotifStatus = "";
@@ -207,6 +213,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                 long startMs = intent.getLongExtra("seekTo", 0);
                 boolean startPaused = intent.getBooleanExtra("paused", false);
                 if (!t.id.isEmpty() || !t.title.isEmpty()) {
+                    if (intent.hasExtra("shuffle")) shuffle = intent.getBooleanExtra("shuffle", shuffle);
                     play(t, q, idx);
                     // «включить с позиции» (синхронизация комнаты «слушаем вместе»): play() сбрасывает
                     // pendingSeekMs, поэтому ставим позицию и паузу после него — onPrepared придёт позже.
@@ -218,6 +225,8 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             }
         } else if (ACTION_TOGGLE.equals(a)) {
             toggle();
+        } else if (ACTION_SET_PLAYING.equals(a)) {
+            setPlaying(intent != null && intent.getBooleanExtra("playing", true));
         } else if (ACTION_NEXT.equals(a)) {
             next(false);
         } else if (ACTION_PREV.equals(a)) {
@@ -308,8 +317,28 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
 
     // ------------------------------------------------------------ playback API
 
-    public void play(Track t, List<Track> q, int idx) {
+    public void playDirect(Track t, List<Track> q, int idx, long startMs, boolean startPaused) {
         if (t == null) return;
+        play(t, q, idx, true, 1);
+        if (startMs > 0) pendingSeekMs = startMs;
+        if (startPaused) pendingStartPaused = true;
+    }
+
+    public void play(Track t, List<Track> q, int idx) {
+        play(t, q, idx, true, 1);
+    }
+
+    private void play(Track t, List<Track> q, int idx, boolean pushHistory, int dir) {
+        if (t == null) return;
+        if (pushHistory && track != null && track.id != null && !track.id.isEmpty()
+                && !track.id.equals(t.id)) {
+            Track top = history.peekLast();
+            if (top == null || top.id == null || !top.id.equals(track.id)) {
+                history.addLast(track);
+                while (history.size() > 50) history.removeFirst();
+            }
+        }
+        lastNavDir = dir < 0 ? -1 : 1;
         List<Track> copy = q == null ? new ArrayList<>() : new ArrayList<>(q);
         track = t;
         queue.clear();
@@ -323,7 +352,9 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         playing = false;
         pendingSeekMs = 0;
         pendingStartPaused = false;
+        retriedStream = false;
         lastNotifStatus = "";
+        rollNextShuffle();
         main.removeCallbacks(upgradeCheck);
         final int token = ++playToken;
         Store.addRecent(this, t);
@@ -361,7 +392,8 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                         if (queue.size() > 1 && noPreviewStreak < queue.size() - 1) {
                             noPreviewStreak++;
                             error = "Не удалось включить: " + t.title + " — пропускаю";
-                            next(true);
+                            if (lastNavDir < 0) prevSkip();
+                            else next(true);
                             return;
                         }
                         error = "Нет интернета или трек недоступен";
@@ -457,6 +489,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         updateSessionState();
         updateNotification();
         notifyListeners();
+        try { Social.get(this).onLocalPlayerEvent(this); } catch (Throwable ignored) {}
     }
 
     @Override public void onCompletion(MediaPlayer m) {
@@ -473,6 +506,42 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     @Override public boolean onError(MediaPlayer m, int what, int extra) {
         if (m != mp) return true;
         Log.w(TAG, "media error " + what + "/" + extra);
+        if (!local && !retriedStream && track != null) {
+            retriedStream = true;
+            preparing = true;
+            playing = false;
+            final int tok = playToken;
+            final Track ft = track;
+            Log.i(TAG, "retrying stream for " + ft.id + " (" + ft.title + ")");
+            updateSessionState();
+            updateNotification();
+            notifyListeners();
+            io.execute(() -> {
+                String url = null;
+                try {
+                    StreamProxy.get().invalidate(ft);
+                    YouTubeAudio.refreshVisitor();
+                    url = StreamProxy.get().resolveTrackUrl(ft);
+                } catch (Throwable e) {
+                    Log.w(TAG, "stream retry resolve: " + e);
+                }
+                final String u = url;
+                main.post(() -> {
+                    if (tok != playToken) return;
+                    if (u != null && !u.isEmpty()) {
+                        startPlayback(u, tok);
+                    } else {
+                        preparing = false;
+                        playing = false;
+                        error = "Не удалось воспроизвести трек";
+                        updateSessionState();
+                        updateNotification();
+                        notifyListeners();
+                    }
+                });
+            });
+            return true;
+        }
         preparing = false;
         playing = false;
         error = local ? "Не удалось воспроизвести файл" : "Не удалось воспроизвести трек";
@@ -482,19 +551,26 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         return true;
     }
 
-    public void toggle() {
+    /** Идемпотентный Play/Pause (для синхронизации в группах без инверсий при быстром спаме). */
+    public void setPlaying(boolean want) {
         if (mp == null) {
-            if (track != null) play(track, queue, index);
+            if (want && track != null) play(track, queue, index, false, 1);
+            else {
+                playing = false;
+                pendingStartPaused = !want;
+                updateSessionState();
+                updateNotification();
+                notifyListeners();
+            }
             return;
         }
-        if (preparing) return;
+        if (preparing) {
+            pendingStartPaused = !want;
+            return;
+        }
         try {
-            if (mp.isPlaying()) {
-                mp.pause();
-                playing = false;
-                abandonFocus();
-                try { PcSync.onPause(this, track); } catch (Throwable ignored) {}
-            } else {
+            boolean actuallyPlaying = mp.isPlaying();
+            if (want && !actuallyPlaying) {
                 if (!requestFocus()) {
                     error = "Звук занят другим приложением";
                     notifyListeners();
@@ -503,18 +579,60 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                 mp.start();
                 playing = true;
                 try { PcSync.onResume(this, track, positionMs()); } catch (Throwable ignored) {}
-                // агент 2 (12:00): если трек стоял на паузе, а полный файл уже приехал — снова ждём его
                 if (!local) {
                     main.removeCallbacks(upgradeCheck);
                     main.postDelayed(upgradeCheck, 700);
                 }
+            } else if (!want && actuallyPlaying) {
+                mp.pause();
+                playing = false;
+                abandonFocus();
+                try { PcSync.onPause(this, track); } catch (Throwable ignored) {}
+            } else {
+                playing = actuallyPlaying;
+                return;
             }
         } catch (Throwable e) {
-            Log.w(TAG, "toggle: " + e);
+            Log.w(TAG, "setPlaying: " + e);
         }
         updateSessionState();
         updateNotification();
         notifyListeners();
+        try { Social.get(this).onLocalPlayerEvent(this); } catch (Throwable ignored) {}
+    }
+
+    public void toggle() {
+        if (mp == null) {
+            if (track != null) play(track, queue, index, false, 1);
+            return;
+        }
+        if (preparing) {
+            pendingStartPaused = !pendingStartPaused;
+            return;
+        }
+        setPlaying(!mp.isPlaying());
+    }
+
+    private void rollNextShuffle() {
+        int n = queue.size();
+        if (shuffle && n > 1) {
+            int ni;
+            do { ni = ThreadLocalRandom.current().nextInt(n); } while (ni == index);
+            nextShuffledIdx = ni;
+        } else {
+            nextShuffledIdx = -1;
+        }
+    }
+
+    /** Трек, который реально включится при следующем нажатии Next (с учётом shuffle). */
+    public Track peekNext() {
+        int n = queue.size();
+        if (n <= 1) return null;
+        if (shuffle) {
+            if (nextShuffledIdx < 0 || nextShuffledIdx >= n || nextShuffledIdx == index) rollNextShuffle();
+            return (nextShuffledIdx >= 0 && nextShuffledIdx < n) ? queue.get(nextShuffledIdx) : null;
+        }
+        return queue.get((index + 1) % n);
     }
 
     public void next(boolean auto) {
@@ -523,7 +641,11 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         int n = queue.size();
         int ni;
         if (shuffle && n > 1) {
-            do { ni = ThreadLocalRandom.current().nextInt(n); } while (ni == index);
+            if (nextShuffledIdx >= 0 && nextShuffledIdx < n && nextShuffledIdx != index) {
+                ni = nextShuffledIdx;
+            } else {
+                do { ni = ThreadLocalRandom.current().nextInt(n); } while (ni == index);
+            }
         } else {
             ni = index + 1;
             if (ni >= n) {
@@ -538,27 +660,53 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                     updateSessionState();
                     updateNotification();
                     notifyListeners();
+                    try { Social.get(this).onLocalPlayerEvent(this); } catch (Throwable ignored) {}
                     return;
                 }
                 ni = 0;
             }
         }
         index = ni;
-        play(queue.get(index), queue, index);
+        play(queue.get(index), queue, index, true, 1);
     }
 
     public void prev() {
-        if (queue.isEmpty()) return;
+        if (queue.isEmpty() && history.isEmpty()) return;
         noPreviewStreak = 0;
         if (positionMs() > 3000 && mp != null) {
             seek(0);
             return;
         }
+        prevSkip();
+    }
+
+    private void prevSkip() {
+        if (!history.isEmpty()) {
+            Track prevT = history.removeLast();
+            if (prevT != null) {
+                int found = -1;
+                for (int i = 0; i < queue.size(); i++) {
+                    Track q = queue.get(i);
+                    if (q != null && prevT.id != null && prevT.id.equals(q.id)) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    index = found;
+                    play(queue.get(found), queue, found, false, -1);
+                } else {
+                    play(prevT, queue, index, false, -1);
+                }
+                return;
+            }
+        }
+        if (queue.isEmpty()) return;
         int n = queue.size();
         int ni = index - 1;
         if (ni < 0) ni = n - 1;
         index = ni;
-        play(queue.get(index), queue, index);
+        play(queue.get(index), queue, index, false, -1);
     }
 
     public void seek(long ms) {
@@ -569,6 +717,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         if (playing) { try { PcSync.onSeek(this, track, ms); } catch (Throwable ignored) {} }
         updateSessionState();
         notifyListeners();
+        try { Social.get(this).onLocalPlayerEvent(this); } catch (Throwable ignored) {}
     }
 
     public void cycleRepeat() {
@@ -578,6 +727,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
 
     public void toggleShuffle() {
         shuffle = !shuffle;
+        rollNextShuffle();
         notifyListeners();
     }
 

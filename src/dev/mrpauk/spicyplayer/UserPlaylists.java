@@ -309,6 +309,9 @@ public final class UserPlaylists {
             }
         }
         if (p.tracks.isEmpty()) return null;
+        p.description = p.tracks.size() < queries.size()
+                ? ("Импортировано · " + p.tracks.size() + " из " + queries.size())
+                : "Импортировано";
         return saveOrUpdate(c, p);
     }
 

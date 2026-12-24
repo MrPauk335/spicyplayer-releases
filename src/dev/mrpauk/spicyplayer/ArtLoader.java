@@ -69,27 +69,42 @@ public final class ArtLoader {
         }
         try {
             File f = cacheFile(c, url);
-            if (!f.exists() || f.length() == 0) {
-                byte[] data = SpotifyApi.httpGetBytes(url, "Mozilla/5.0 (Linux; Android 16) SpicyPlayer/2.0");
-                if (data == null || data.length == 0) {
-                    android.util.Log.w("SpicyPlayer", "art: download failed " + url);
-                    return null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (!f.exists() || f.length() == 0) {
+                    byte[] data = SpotifyApi.httpGetBytes(url, "Mozilla/5.0 (Linux; Android 16) SpicyPlayer/2.0");
+                    if (data == null || data.length == 0) {
+                        android.util.Log.w("SpicyPlayer", "art: download failed " + url);
+                        return null;
+                    }
+                    File tmp = new File(f.getParentFile(), f.getName() + "." + Thread.currentThread().getId() + ".tmp");
+                    try (FileOutputStream fo = new FileOutputStream(tmp)) {
+                        fo.write(data);
+                    }
+                    if (!tmp.renameTo(f)) {
+                        tmp.delete();
+                    }
+                    if (!f.exists()) {
+                        b = decodeScaled(data, 720);
+                        if (b != null) MEM.put(url, b);
+                        return b;
+                    }
                 }
-                try (FileOutputStream fo = new FileOutputStream(f)) {
-                    fo.write(data);
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+                int sample = 1;
+                int max = Math.max(o.outWidth, o.outHeight);
+                while (max / sample > 720) sample *= 2;
+                BitmapFactory.Options o2 = new BitmapFactory.Options();
+                o2.inSampleSize = sample;
+                b = BitmapFactory.decodeFile(f.getAbsolutePath(), o2);
+                if (b != null) {
+                    MEM.put(url, b);
+                    return b;
                 }
+                f.delete();
             }
-            BitmapFactory.Options o = new BitmapFactory.Options();
-            o.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(f.getAbsolutePath(), o);
-            int sample = 1;
-            int max = Math.max(o.outWidth, o.outHeight);
-            while (max / sample > 720) sample *= 2;
-            BitmapFactory.Options o2 = new BitmapFactory.Options();
-            o2.inSampleSize = sample;
-            b = BitmapFactory.decodeFile(f.getAbsolutePath(), o2);
-            if (b != null) MEM.put(url, b);
-            return b;
+            return null;
         } catch (Throwable t) {
             android.util.Log.w("SpicyPlayer", "art: " + t + " " + url);
             return null;

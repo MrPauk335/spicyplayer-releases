@@ -157,14 +157,39 @@ final class Mqtt {
             }
             if (!running) break;
             try { Thread.sleep(backoff); } catch (InterruptedException ie) { break; }
-            backoff = Math.min(30000, backoff * 2);
+            backoff = Math.min(10000, backoff * 2);
         }
     }
 
     private void connectSocket() throws IOException {
+        java.net.InetAddress[] resolved = java.net.InetAddress.getAllByName(host);
+        java.util.List<java.net.InetAddress> ordered = new java.util.ArrayList<>();
+        // Сначала IPv4: на broker.hivemq.com:8883 IPv6 часто отдаёт ECONNREFUSED на мобильных сетях
+        for (java.net.InetAddress addr : resolved) {
+            if (addr instanceof java.net.Inet4Address) ordered.add(addr);
+        }
+        for (java.net.InetAddress addr : resolved) {
+            if (!(addr instanceof java.net.Inet4Address)) ordered.add(addr);
+        }
+        if (ordered.isEmpty()) throw new IOException("dns empty: " + host);
+
+        IOException lastErr = null;
+        java.net.Socket raw = null;
+        for (java.net.InetAddress addr : ordered) {
+            java.net.Socket candidate = new java.net.Socket();
+            try {
+                candidate.connect(new java.net.InetSocketAddress(addr, port), 5000);
+                try { candidate.setTcpNoDelay(true); } catch (Throwable ignored) {}
+                raw = candidate;
+                break;
+            } catch (IOException e) {
+                lastErr = e;
+                try { candidate.close(); } catch (Throwable ignored) {}
+            }
+        }
+        if (raw == null) throw lastErr != null ? lastErr : new IOException("connect failed: " + host);
+
         SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-        java.net.Socket raw = new java.net.Socket();
-        raw.connect(new java.net.InetSocketAddress(host, port), 10000);
         SSLSocket s = (SSLSocket) sf.createSocket(raw, host, port, true);
         s.setSoTimeout(15000);
         s.setKeepAlive(true);

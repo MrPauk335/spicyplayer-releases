@@ -15,6 +15,8 @@ public final class Track {
     /** spotify:artist:… первого исполнителя (чтобы открыть профиль артиста из трека). */
     public String artistUri = "";
     public String album = "";
+    /** spotify:album:… или deezer:album:… (чтобы открывать весь альбом, а не 1 локальный трек). */
+    public String albumUri = "";
     public String art = "";
     public String preview = "";
     public long durationMs = 0;
@@ -35,6 +37,7 @@ public final class Track {
             o.put("artists", artists);
             o.put("artistUri", artistUri);
             o.put("album", album);
+            o.put("albumUri", albumUri);
             o.put("art", art);
             o.put("preview", preview);
             o.put("durationMs", durationMs);
@@ -51,6 +54,7 @@ public final class Track {
         t.artists = o.optString("artists", "");
         t.artistUri = o.optString("artistUri", "");
         t.album = o.optString("album", "");
+        t.albumUri = o.optString("albumUri", "");
         t.art = o.optString("art", "");
         t.preview = o.optString("preview", "");
         t.durationMs = o.optLong("durationMs", 0);

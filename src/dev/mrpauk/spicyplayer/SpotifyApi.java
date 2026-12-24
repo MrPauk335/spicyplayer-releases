@@ -153,6 +153,11 @@ public final class SpotifyApi {
 
     /** Все треки альбома по его uri/id (queryAlbumTracks, страницами по 50). */
     public static List<Track> albumTracks(String albumIdOrUri, String auth, String fallbackArt) throws Exception {
+        return albumTracks(albumIdOrUri, auth, fallbackArt, "");
+    }
+
+    /** Все треки альбома по его uri/id (queryAlbumTracks, страницами по 50) с фолбэком названия и обложки. */
+    public static List<Track> albumTracks(String albumIdOrUri, String auth, String fallbackArt, String fallbackAlbum) throws Exception {
         if (auth == null || auth.isEmpty()) throw new AuthException("no token");
         String uri = albumIdOrUri == null ? "" : albumIdOrUri.trim();
         if (!uri.startsWith("spotify:album:")) uri = "spotify:album:" + uri;
@@ -180,6 +185,8 @@ public final class SpotifyApi {
                 Track t = parseTrack(it.optJSONObject("track"));
                 if (t == null) continue;
                 if (t.art.isEmpty() && fallbackArt != null) t.art = fallbackArt;
+                if (t.album.isEmpty() && fallbackAlbum != null) t.album = fallbackAlbum;
+                if (t.albumUri.isEmpty()) t.albumUri = uri;
                 out.add(t);
                 added++;
             }
@@ -203,6 +210,7 @@ public final class SpotifyApi {
         JSONObject alb = tr.optJSONObject("albumOfTrack");
         if (alb != null) {
             t.album = alb.optString("name", "");
+            t.albumUri = alb.optString("uri", "");
             t.art = bestArt(alb.optJSONObject("coverArt"));
         }
         JSONObject ars = tr.optJSONObject("artists");
@@ -314,6 +322,7 @@ public final class SpotifyApi {
                     JSONObject alb = d.optJSONObject("albumOfTrack");
                     if (alb != null) {
                         t.album = alb.optString("name", "");
+                        t.albumUri = alb.optString("uri", "");
                         t.art = bestArt(alb.optJSONObject("coverArt"));
                     }
                     JSONObject ars = d.optJSONObject("artists");

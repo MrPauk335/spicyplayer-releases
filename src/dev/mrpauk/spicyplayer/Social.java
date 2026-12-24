@@ -51,9 +51,16 @@ public final class Social {
         public FriendProfile profile;
     }
 
+    public static final int[] AVATAR_COLORS = {
+            0xFF5E5CE6, 0xFF38BDF8, 0xFFEC4899, 0xFFF59E0B, 0xFF2E6F5E, 0xFF6B2D2D, 0xFF1ED760
+    };
+
     /** Публичный профиль друга (приходит из retained-топика spicyplayer/v1/prof/<id>). */
     public static final class FriendProfile {
         public String name = "";
+        public int avatarColor = 0;
+        public String avatarB64 = "";
+        public android.graphics.Bitmap avatarBmp = null;
         public boolean showTaste = true;
         public boolean showPlaylists = true;
         public final List<String> topArtists = new ArrayList<>();
@@ -122,6 +129,8 @@ public final class Social {
         public boolean playing;
         public long posMs;
         public long ts;
+        public long seq;
+        public int queueIndex = -1;
         public long receivedAt;
         public List<Track> queue = new ArrayList<>();
         public List<Member> members = new ArrayList<>();
@@ -196,6 +205,12 @@ public final class Social {
     private boolean lastRoomPlaying = false;
     private long lastRoomPos = 0;
     private long lastRoomAt = 0;
+    private long roomSeq = 0;
+    private boolean roomPubPending = false;
+    private long clockOffsetMs = 0;
+    private final long[] offsetSamples = new long[5];
+    private int offsetCount = 0;
+    private int offsetIdx = 0;
     private long lastGuestPlayAt = 0;
     private String lastGuestPlayId = "";
     private long lastGuestSeekAt = 0;
@@ -259,6 +274,8 @@ public final class Social {
             }
         });
         mqtt.subscribe(PREFIX + "u/" + myId + "/in");
+        mqtt.subscribe(PREFIX + "req/" + myId + "/+");
+        mqtt.subscribe(PREFIX + "acc/" + myId + "/+");
         mqtt.subscribe(PREFIX + "pc/" + myId + "/status");
         mqtt.start();
     }
@@ -267,6 +284,24 @@ public final class Social {
         started = false;
         connected = false;
         if (mqtt != null) { try { mqtt.stop(); } catch (Throwable ignored) {} mqtt = null; }
+    }
+
+    /** Перезагрузить профиль/друзей/ID после восстановления из бэкапа. */
+    public void reloadAfterRestore() {
+        stop();
+        synchronized (this) {
+            friends.clear();
+            requests.clear();
+            outgoing.clear();
+            inbox.clear();
+            members.clear();
+            room = null;
+            roomState = null;
+        }
+        lastPresenceKey = "";
+        load();
+        start();
+        fireChanged();
     }
 
     public boolean isConnected() { return connected; }
@@ -292,12 +327,22 @@ public final class Social {
         Mqtt m = mqtt;
         if (m == null) return;
         m.subscribe(PREFIX + "u/" + myId + "/in");
+        m.subscribe(PREFIX + "req/" + myId + "/+");
+        m.subscribe(PREFIX + "acc/" + myId + "/+");
         m.subscribe(PREFIX + "pc/" + myId + "/status");
         List<Friend> fs;
-        synchronized (this) { fs = new ArrayList<>(friends); }
+        List<String> outList;
+        synchronized (this) {
+            fs = new ArrayList<>(friends);
+            outList = new ArrayList<>(outgoing);
+        }
         for (Friend f : fs) {
             m.subscribe(PREFIX + "p/" + f.id);
             m.subscribe(PREFIX + "prof/" + f.id);
+        }
+        // Переотправляем висящие исходящие заявки (и retained для новых клиентов, и u/<id>/in для старых v2.0.0)
+        for (String toId : outList) {
+            if (toId != null && toId.length() == 8) sendFriendRequestPacket(toId);
         }
         RoomInfo r = room;
         if (r != null && "guest".equals(r.role)) m.subscribe(PREFIX + "r/" + r.code);
@@ -452,6 +497,8 @@ public final class Social {
 
     public synchronized List<InboxItem> inbox() { return new ArrayList<>(inbox); }
 
+    public synchronized List<String> outgoing() { return new ArrayList<>(outgoing); }
+
     public synchronized boolean isOutgoing(String id) { return outgoing.contains(id); }
 
     public synchronized RoomInfo room() {
@@ -475,6 +522,23 @@ public final class Social {
 
     // ------------------------------------------------------------ friends
 
+    private void sendFriendRequestPacket(String id) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "req");
+            o.put("from", myId);
+            o.put("name", myName());
+            o.put("ts", System.currentTimeMillis());
+            String json = o.toString();
+            // Retained-ящик для доставки даже если друг сейчас оффлайн
+            publish(PREFIX + "req/" + id + "/" + myId, json, true);
+            // Обратная совместимость со старыми клиентами v2.0.0
+            publish(PREFIX + "u/" + id + "/in", json, false);
+        } catch (Throwable t) {
+            Log.w(TAG, "sendFriendRequestPacket: " + t);
+        }
+    }
+
     public void addFriend(String rawId) {
         String id = normalizeId(rawId);
         if (id.length() != 8) { fireToast("ID друга — 8 символов, например ABCD-EFGH"); return; }
@@ -484,16 +548,31 @@ public final class Social {
             if (!outgoing.contains(id)) outgoing.add(id);
         }
         save();
-        try {
-            JSONObject o = new JSONObject();
-            o.put("type", "req");
-            o.put("from", myId);
-            o.put("name", myName());
-            publish(PREFIX + "u/" + id + "/in", o.toString(), false);
+        if (connected) {
+            sendFriendRequestPacket(id);
             fireToast("Заявка отправлена: " + formatId(id));
-        } catch (Throwable t) {
-            Log.w(TAG, "addFriend: " + t);
+        } else {
+            fireToast("Нет связи с сервером — заявка сохранена и уйдёт при подключении");
         }
+        fireChanged();
+    }
+
+    public void resendOutgoing(String rawId) {
+        String id = normalizeId(rawId);
+        if (id.length() != 8) return;
+        if (connected) {
+            sendFriendRequestPacket(id);
+            fireToast("Заявка отправлена повторно: " + formatId(id));
+        } else {
+            fireToast("Нет связи с сервером друзей — переподключение…");
+        }
+    }
+
+    public void cancelOutgoing(String rawId) {
+        String id = normalizeId(rawId);
+        synchronized (this) { outgoing.remove(id); }
+        save();
+        publish(PREFIX + "req/" + id + "/" + myId, "", true);
         fireChanged();
     }
 
@@ -501,6 +580,7 @@ public final class Social {
         if (r == null) return;
         synchronized (this) {
             requests.removeIf(x -> x.id.equals(r.id));
+            outgoing.remove(r.id);
             boolean have = false;
             for (Friend f : friends) if (f.id.equals(r.id)) { have = true; f.name = r.name; break; }
             if (!have) {
@@ -513,12 +593,17 @@ public final class Social {
         }
         save();
         subscribePresence(r.id);
+        // Очищаем входящую retained-заявку и подтверждаем (и retained, и legacy)
+        publish(PREFIX + "req/" + myId + "/" + r.id, "", true);
         try {
             JSONObject o = new JSONObject();
             o.put("type", "acc");
             o.put("from", myId);
             o.put("name", myName());
-            publish(PREFIX + "u/" + r.id + "/in", o.toString(), false);
+            o.put("ts", System.currentTimeMillis());
+            String json = o.toString();
+            publish(PREFIX + "acc/" + r.id + "/" + myId, json, true);
+            publish(PREFIX + "u/" + r.id + "/in", json, false);
         } catch (Throwable ignored) {}
         fireToast("Теперь вы друзья: " + (r.name == null || r.name.isEmpty() ? formatId(r.id) : r.name));
         fireChanged();
@@ -528,6 +613,7 @@ public final class Social {
         if (r == null) return;
         synchronized (this) { requests.removeIf(x -> x.id.equals(r.id)); }
         save();
+        publish(PREFIX + "req/" + myId + "/" + r.id, "", true);
         try {
             JSONObject o = new JSONObject();
             o.put("type", "decline");
@@ -579,12 +665,38 @@ public final class Social {
         fireChanged();
     }
 
-    /** Публикует профиль пользователя (вкусы, публичные плейлисты и треки для Blend) с учётом настроек приватности. */
+    public int myAvatarColor() {
+        int idx = sp.getInt("avatar_color_idx", 0);
+        return AVATAR_COLORS[Math.abs(idx) % AVATAR_COLORS.length];
+    }
+
+    private static String encodeAvatarBase64(Context app) {
+        try {
+            java.io.File f = new java.io.File(app.getFilesDir(), "profile_avatar.jpg");
+            if (!f.exists() || f.length() == 0) return "";
+            android.graphics.Bitmap raw = android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath());
+            if (raw == null) return "";
+            android.graphics.Bitmap small = android.graphics.Bitmap.createScaledBitmap(raw, 128, 128, true);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 65, bos);
+            if (small != raw) small.recycle();
+            raw.recycle();
+            byte[] bytes = bos.toByteArray();
+            if (bytes.length == 0 || bytes.length > 48000) return "";
+            return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** Публикует профиль пользователя (аватарку, вкусы, публичные плейлисты и треки для Blend) с учётом приватности. */
     public void publishProfile() {
         try {
             JSONObject o = new JSONObject();
             o.put("n", myName());
             o.put("ts", System.currentTimeMillis());
+            o.put("ac", myAvatarColor());
+            o.put("av", encodeAvatarBase64(app));
             boolean st = isShowTaste();
             boolean spl = isShowPlaylists();
             o.put("st", st);
@@ -811,6 +923,7 @@ public final class Social {
         }
         lastGuestPlayId = "";
         lastGuestPlayAt = 0;
+        synchronized (offsetSamples) { offsetCount = 0; offsetIdx = 0; clockOffsetMs = 0; }
         save();
         if (mqtt != null) mqtt.subscribe(PREFIX + "r/" + code);
         lastJoinSentAt = System.currentTimeMillis();
@@ -903,22 +1016,29 @@ public final class Social {
         RoomInfo r = room;
         if (r == null || !"host".equals(r.role)) return;
         try {
+            roomSeq = Math.max(roomSeq + 1, now);
             JSONObject o = new JSONObject();
             o.put("h", myId);
             o.put("n", myName());
             o.put("code", r.code);
+            o.put("seq", roomSeq);
             o.put("t", t == null ? JSONObject.NULL : t.toJson());
             o.put("p", playing);
             o.put("pos", pos);
             o.put("ts", now);
-            // Передаём не только текущий трек, но и целую очередь (до 15 следующих треков)
+            // Передаём контекст очереди: до 5 предыдущих + текущий + до 14 следующих треков
             if (s != null && s.queue != null && !s.queue.isEmpty()) {
-                List<Track> nextQ = new ArrayList<>();
-                int start = Math.max(0, s.index);
-                for (int i = 0; i < Math.min(15, s.queue.size()); i++) {
-                    nextQ.add(s.queue.get((start + i) % s.queue.size()));
+                int qn = s.queue.size();
+                int curIdx = Math.max(0, Math.min(s.index, qn - 1));
+                int back = Math.min(5, curIdx);
+                int start = curIdx - back;
+                int count = Math.min(20, qn - start);
+                List<Track> slice = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    slice.add(s.queue.get(start + i));
                 }
-                o.put("q", Track.listToJson(nextQ));
+                o.put("q", Track.listToJson(slice));
+                o.put("qi", back);
             }
             JSONArray ma = new JSONArray();
             List<Member> ms;
@@ -940,6 +1060,29 @@ public final class Social {
         } catch (Throwable e) {
             Log.w(TAG, "publishRoom: " + e);
         }
+    }
+
+    /** Мгновенное уведомление от PlayerService: хост сразу пушит новое состояние комнаты (без ожидания 500мс тика). */
+    public void onLocalPlayerEvent(PlayerService s) {
+        if (!started || !isHost()) return;
+        main.post(() -> {
+            if (roomPubPending || !isHost()) return;
+            roomPubPending = true;
+            main.postDelayed(() -> {
+                roomPubPending = false;
+                if (!isHost()) return;
+                PlayerService ps = s != null ? s : PlayerService.instance;
+                long now = System.currentTimeMillis();
+                publishRoom(ps, ps != null ? ps.track : null, ps != null && ps.playing,
+                        ps != null ? ps.positionMs() : 0, now);
+            }, 30);
+        });
+    }
+
+    private void syncGuestNow() {
+        if (!started || !isGuest()) return;
+        PlayerService ps = PlayerService.instance;
+        syncGuest(ps, ps != null ? ps.track : null, System.currentTimeMillis());
     }
 
     /** Вызывается из MainActivity.tick каждые 500 мс. */
@@ -986,28 +1129,58 @@ public final class Social {
         }
     }
 
+    private void recordClockOffset(long hostTs, long receivedAt) {
+        if (hostTs <= 0) return;
+        long sample = hostTs - receivedAt;
+        synchronized (offsetSamples) {
+            offsetSamples[offsetIdx] = sample;
+            offsetIdx = (offsetIdx + 1) % offsetSamples.length;
+            if (offsetCount < offsetSamples.length) offsetCount++;
+            long[] tmp = new long[offsetCount];
+            System.arraycopy(offsetSamples, 0, tmp, 0, offsetCount);
+            java.util.Arrays.sort(tmp);
+            clockOffsetMs = tmp[tmp.length / 2];
+        }
+    }
+
     private void syncGuest(PlayerService s, Track t, long now) {
         RoomState st = roomState;
         if (st == null || st.track == null) return;
         MainActivity a = actRef.get();
         if (a == null) return;
-        long expected = st.posMs + (st.playing ? Math.max(0, now - st.ts) : 0);
+        // Компенсируем разницу системных часов между устройствами
+        long hostNow = now + clockOffsetMs;
+        long expected = st.posMs + (st.playing ? Math.max(0, hostNow - st.ts) : 0);
         long dur = st.track.durationMs > 0 ? st.track.durationMs : (s != null ? s.duration() : 0);
         if (dur > 0 && expected > dur) expected = dur;
         boolean sameTrack = s != null && t != null && st.track.id.equals(t.id);
         if (!sameTrack) {
-            if (st.track.id.equals(lastGuestPlayId) && now - lastGuestPlayAt < 5000) return;
+            if (st.track.id.equals(lastGuestPlayId) && now - lastGuestPlayAt < 2500) return;
             lastGuestPlayId = st.track.id;
             lastGuestPlayAt = now;
-            a.roomPlay(st.track, st.queue, expected, st.playing);
+            a.roomPlay(st.track, st.queue, st.queueIndex, expected, st.playing);
             return;
         }
-        if (s.preparing) return;
-        if (st.playing && !s.playing) { a.roomToggle(); return; }
-        if (!st.playing && s.playing) { a.roomToggle(); return; }
-        // догоняем позицию хоста и на паузе тоже (хост перемотал, стоя на паузе)
+        // Если трек ещё грузится — обновляем целевое состояние (pendingStartPaused) без инверсии
+        if (s.preparing) {
+            s.setPlaying(st.playing);
+            return;
+        }
+        // Идемпотентный Play/Pause: никогда не используем toggle(), чтобы быстрые нажатия не инвертировались
+        if (s.playing != st.playing) {
+            a.roomSetPlaying(st.playing);
+            long driftNow = Math.abs(s.positionMs() - expected);
+            if (driftNow > 500) {
+                lastGuestSeekAt = now;
+                a.roomSeek(expected);
+            }
+            return;
+        }
+        // Точная подгонка позиции (раньше был лаг 2.5с / 3.5с)
         long drift = s.positionMs() - expected;
-        if (Math.abs(drift) > 2500 && now - lastGuestSeekAt > 3500) {
+        long seekCooldown = st.playing ? 900 : 350;
+        long seekThreshold = st.playing ? 700 : 350;
+        if (Math.abs(drift) > seekThreshold && now - lastGuestSeekAt > seekCooldown) {
             lastGuestSeekAt = now;
             a.roomSeek(expected);
         }
@@ -1020,6 +1193,22 @@ public final class Social {
         try {
             if (topic.equals(PREFIX + "u/" + myId + "/in")) {
                 handleInbox(payload);
+            } else if (topic.startsWith(PREFIX + "req/" + myId + "/")) {
+                String fromId = topic.substring((PREFIX + "req/" + myId + "/").length());
+                if (payload == null || payload.isEmpty()) {
+                    boolean rm;
+                    synchronized (this) { rm = requests.removeIf(x -> x.id.equals(fromId)); }
+                    if (rm) { save(); fireChanged(); }
+                } else {
+                    handleInbox(payload);
+                }
+            } else if (topic.startsWith(PREFIX + "acc/" + myId + "/")) {
+                String fromId = topic.substring((PREFIX + "acc/" + myId + "/").length());
+                if (payload != null && !payload.isEmpty()) {
+                    handleInbox(payload);
+                    publish(topic, "", true);
+                    publish(PREFIX + "req/" + fromId + "/" + myId, "", true);
+                }
             } else if (topic.startsWith(PREFIX + "p/")) {
                 String id = topic.substring((PREFIX + "p/").length());
                 handlePresence(id, payload);
@@ -1094,6 +1283,16 @@ public final class Social {
             JSONObject o = new JSONObject(payload);
             fp.name = o.optString("n", "");
             fp.updatedAt = o.optLong("ts", 0);
+            fp.avatarColor = o.optInt("ac", 0);
+            fp.avatarB64 = o.optString("av", "");
+            if (!fp.avatarB64.isEmpty() && fp.avatarB64.length() < 90000) {
+                try {
+                    byte[] bytes = android.util.Base64.decode(fp.avatarB64, android.util.Base64.DEFAULT);
+                    fp.avatarBmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                } catch (Throwable ignored) {
+                    fp.avatarBmp = null;
+                }
+            }
             fp.showTaste = o.optBoolean("st", true);
             fp.showPlaylists = o.optBoolean("spl", true);
             JSONArray ta = o.optJSONArray("artists");
@@ -1144,6 +1343,7 @@ public final class Social {
             st.hostId = o.optString("h", "");
             st.hostName = o.optString("n", "");
             st.code = o.optString("code", code);
+            st.seq = o.optLong("seq", 0);
             JSONObject tj = o.optJSONObject("t");
             if (tj != null) st.track = Track.fromJson(tj);
             st.playing = o.optBoolean("p", false);
@@ -1152,6 +1352,7 @@ public final class Social {
             st.receivedAt = System.currentTimeMillis();
             JSONArray qa = o.optJSONArray("q");
             if (qa != null) st.queue = Track.listFromJson(qa);
+            st.queueIndex = o.optInt("qi", -1);
             JSONArray ma = o.optJSONArray("m");
             if (ma != null) {
                 for (int i = 0; i < ma.length(); i++) {
@@ -1170,6 +1371,12 @@ public final class Social {
         boolean sendInitialJoin = false;
         synchronized (this) {
             if (room == null || !"guest".equals(room.role) || !code.equals(room.code)) return;
+            // Игнорируем устаревшие пакеты, пришедшие не по порядку
+            if (roomState != null && st.seq > 0 && roomState.seq > 0
+                    && st.hostId.equals(roomState.hostId) && st.seq < roomState.seq) {
+                return;
+            }
+            recordClockOffset(st.ts, st.receivedAt);
             roomState = st;
             String prevHost = room.hostId == null ? "" : room.hostId;
             if (st.hostId != null && !st.hostId.isEmpty()) {
@@ -1182,6 +1389,8 @@ public final class Social {
             lastJoinSentAt = System.currentTimeMillis();
             sendJoin("join");
         }
+        // Мгновенно синхронизируем плеер гостя (не ждём 500мс тика)
+        main.post(this::syncGuestNow);
         fireChanged();
     }
 
@@ -1265,7 +1474,6 @@ public final class Social {
                 it.track = t;
                 addInbox(it);
                 Store.addShared(app, Collections.singletonList(t));
-                DeviceSync.get(app).kick();
                 fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " прислал трек: " + t.title);
                 break;
             }
@@ -1283,8 +1491,11 @@ public final class Social {
                 it.tracks = tracks;
                 addInbox(it);
                 Store.addShared(app, tracks);
-                DeviceSync.get(app).kick();
                 fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " прислал плейлист «" + it.name + "» (" + tracks.size() + ")");
+                main.post(() -> {
+                    MainActivity a = actRef.get();
+                    if (a != null) a.promptDownloadTracks("Плейлист от " + (fromName.isEmpty() ? formatId(from) : fromName) + " «" + it.name + "»", tracks, false);
+                });
                 break;
             }
             case "room": {
@@ -1345,11 +1556,14 @@ public final class Social {
                     MainActivity a = actRef.get();
                     if (a == null) return;
                     switch (act) {
+                        case "play": a.roomSetPlaying(true); break;
+                        case "pause": a.roomSetPlaying(false); break;
                         case "toggle": a.roomToggle(); break;
                         case "next": a.roomNext(); break;
                         case "prev": a.roomPrev(); break;
                         case "seek": a.roomSeek(pos); break;
                     }
+                    onLocalPlayerEvent(PlayerService.instance);
                 });
                 break;
             }
@@ -1411,6 +1625,7 @@ public final class Social {
         }
         lastGuestPlayId = "";
         lastGuestPlayAt = 0;
+        synchronized (offsetSamples) { offsetCount = 0; offsetIdx = 0; clockOffsetMs = 0; }
         if (mqtt != null) mqtt.subscribe(PREFIX + "r/" + code);
         lastJoinSentAt = 0;
         save();
@@ -1429,6 +1644,7 @@ public final class Social {
                 nm.createNotificationChannel(ch);
             }
             android.content.Intent open = new android.content.Intent(app, MainActivity.class);
+            open.putExtra("open_tab", 3);
             open.setFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
             android.app.PendingIntent pi = android.app.PendingIntent.getActivity(app, 77, open,
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);

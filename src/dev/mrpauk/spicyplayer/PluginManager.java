@@ -60,6 +60,7 @@ public final class PluginManager {
     private WebView runtime;
     private boolean initialized = false;
     private volatile String bannerTitle = "", bannerText = "";
+    private String lastEmittedTrackId = "";
 
     private PluginManager(Context app) {
         this.app = app;
@@ -270,6 +271,8 @@ public final class PluginManager {
 
     public void emitTrackChange(Track t) {
         if (runtime == null || t == null) return;
+        if (t.id != null && !t.id.isEmpty() && t.id.equals(lastEmittedTrackId)) return;
+        lastEmittedTrackId = t.id == null ? "" : t.id;
         MainActivity a = actRef.get();
         if (a == null) return;
         final String js = "window.__spEmit && window.__spEmit('trackChange', " + t.toJson().toString() + ");";

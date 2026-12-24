@@ -37,8 +37,9 @@ final class FriendsScreen implements Social.Listener {
     private final ImageView avatarImg;
     private final TextView avatarLetter;
     private final EditText addInput;
-    private final LinearLayout artistsBox, playlistsBox, reqBox, friendsBox, roomBox, inboxBox;
-    private String reqSig = "", frSig = "", roomSig = "", inSig = "", artSig = "", plSig = "";
+    private final LinearLayout artistsBox, playlistsBox, reqBox, outBox, friendsBox, roomBox, inboxBox;
+    private TextView connStatusTv;
+    private String reqSig = "", outSig = "", frSig = "", roomSig = "", inSig = "", artSig = "", plSig = "";
     private boolean dirty = true;
     private android.graphics.Bitmap cachedAvatarBmp = null;
     private long cachedAvatarMtime = -1L;
@@ -133,6 +134,16 @@ final class FriendsScreen implements Social.Listener {
         prof.addView(profScroll);
         col.addView(prof, cardLp());
 
+        connStatusTv = UiKit.tv(a, "Нет связи с сервером друзей — переподключение…", 12f, UiKit.AMBER, Fonts.uiRegular());
+        connStatusTv.setPadding(a.dp(4), a.dp(8), 0, 0);
+        connStatusTv.setVisibility(View.GONE);
+        col.addView(connStatusTv);
+
+        // ---- входящие заявки в друзья (сразу наверху, чтобы не искать внизу экрана!)
+        reqBox = new LinearLayout(a);
+        reqBox.setOrientation(LinearLayout.VERTICAL);
+        col.addView(reqBox, cardLp());
+
         // ---- твои вкусы: карточки любимых артистов (кликабельные профили Spotify)
         artistsBox = new LinearLayout(a);
         artistsBox.setOrientation(LinearLayout.VERTICAL);
@@ -158,12 +169,12 @@ final class FriendsScreen implements Social.Listener {
         alp.setMargins(a.dp(8), 0, 0, 0);
         addRow.addView(bAdd, alp);
         add.addView(addRow);
+        outBox = new LinearLayout(a);
+        outBox.setOrientation(LinearLayout.VERTICAL);
+        add.addView(outBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         col.addView(add, cardLp());
 
         // ---- динамические секции
-        reqBox = new LinearLayout(a);
-        reqBox.setOrientation(LinearLayout.VERTICAL);
-        col.addView(reqBox, cardLp());
         friendsBox = new LinearLayout(a);
         friendsBox.setOrientation(LinearLayout.VERTICAL);
         col.addView(friendsBox, cardLp());
@@ -185,7 +196,7 @@ final class FriendsScreen implements Social.Listener {
     private LinearLayout card() {
         LinearLayout c = new LinearLayout(a);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(UiKit.gd(a, UiKit.ELEV, 10f));
+        c.setBackground(UiKit.gd(a, UiKit.ELEV, ThemeEngine.current().cardRadiusDp));
         c.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
         return c;
     }
@@ -204,7 +215,7 @@ final class FriendsScreen implements Social.Listener {
 
     private TextView btn(String label, int bg, int fg, Runnable r) {
         TextView t = UiKit.tv(a, label, 13f, fg, Fonts.uiBold());
-        t.setBackground(UiKit.gd(a, bg, 18f));
+        t.setBackground(UiKit.gd(a, bg, ThemeEngine.current().chipRadiusDp));
         t.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8));
         t.setSingleLine(true);
         t.setClickable(true);
@@ -281,7 +292,7 @@ final class FriendsScreen implements Social.Listener {
         refresh();
     }
 
-    private void pickTrackFor(final Social.Friend f) {
+    void pickTrackFor(final Social.Friend f) {
         List<Track> pool = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (Track t : a.mergedLibrary()) {
@@ -305,7 +316,7 @@ final class FriendsScreen implements Social.Listener {
                 .show();
     }
 
-    private void pickPlaylistFor(final Social.Friend f) {
+    void pickPlaylistFor(final Social.Friend f) {
         final List<Track> liked = Store.getLiked(a);
         final List<Track> recent = Store.getRecent(a);
         final List<UserPlaylists.Playlist> mine = UserPlaylists.getAll(a);
@@ -327,16 +338,16 @@ final class FriendsScreen implements Social.Listener {
                     if (which == 0) {
                         if (liked.isEmpty()) { a.toast("«Мне нравится» пуст"); return; }
                         boolean ok = Social.get(a).sendPlaylist(f.id, "Мне нравится", liked);
-                        a.toast(ok ? "Плейлист отправлен (" + liked.size() + " треков)" : "Не удалось отправить");
+                        a.toast(ok ? "Плейлист отправлен (" + liked.size() + " " + UiKit.tracksWord(liked.size()) + ")" : "Не удалось отправить");
                     } else if (which == 1) {
                         if (recent.isEmpty()) { a.toast("«Недавние» пусты"); return; }
                         boolean ok = Social.get(a).sendPlaylist(f.id, "Недавние", recent);
-                        a.toast(ok ? "Плейлист отправлен (" + recent.size() + " треков)" : "Не удалось отправить");
+                        a.toast(ok ? "Плейлист отправлен (" + recent.size() + " " + UiKit.tracksWord(recent.size()) + ")" : "Не удалось отправить");
                     } else if (which < spOffset) {
                         UserPlaylists.Playlist p = mine.get(which - 2);
                         if (p.tracks.isEmpty()) { a.toast("Плейлист пуст"); return; }
                         boolean ok = Social.get(a).sendPlaylist(f.id, p.name, p.tracks);
-                        a.toast(ok ? "Плейлист отправлен (" + p.tracks.size() + " треков)" : "Не удалось отправить");
+                        a.toast(ok ? "Плейлист отправлен (" + p.tracks.size() + " " + UiKit.tracksWord(p.tracks.size()) + ")" : "Не удалось отправить");
                     } else {
                         final SpotifySync.Entity e = sp.get(which - spOffset);
                         final String token = a.authToken;
@@ -355,7 +366,7 @@ final class FriendsScreen implements Social.Listener {
                             }
                             final String ferr = err;
                             final int fn = n;
-                            a.runOnUiThread(() -> a.toast(ferr == null ? "Плейлист «" + e.name + "» отправлен (" + fn + " треков)" : ferr));
+                            a.runOnUiThread(() -> a.toast(ferr == null ? "Плейлист «" + e.name + "» отправлен (" + fn + " " + UiKit.tracksWord(fn) + ")" : ferr));
                         }, "SpicySharePl").start();
                     }
                 })
@@ -377,10 +388,12 @@ final class FriendsScreen implements Social.Listener {
                         java.io.File f = new java.io.File(a.getFilesDir(), "profile_avatar.jpg");
                         if (f.exists()) f.delete();
                         updateAvatarView(Social.get(a).myName());
+                        Social.get(a).publishProfile();
                     } else {
                         java.io.File f = new java.io.File(a.getFilesDir(), "profile_avatar.jpg");
                         if (f.exists()) f.delete();
                         updateAvatarView(Social.get(a).myName());
+                        Social.get(a).publishProfile();
                         a.toast("Фото сброшено");
                     }
                 })
@@ -462,12 +475,7 @@ final class FriendsScreen implements Social.Listener {
             nm.setPadding(0, a.dp(7), 0, 0);
             card.addView(nm, new LinearLayout.LayoutParams(a.dp(92), ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            String subTxt = "Исполнитель";
-            if (ov != null && ov.monthlyListeners > 0) {
-                subTxt = ov.monthlyListeners >= 1_000_000
-                        ? String.format(java.util.Locale.US, "%.1f млн", ov.monthlyListeners / 1_000_000.0)
-                        : (ov.monthlyListeners / 1000) + " тыс.";
-            }
+            String subTxt = UiKit.artistSub(ov, true);
             TextView sub = UiKit.tv(a, subTxt, 11.5f, UiKit.SUB, Fonts.uiRegular());
             sub.setGravity(Gravity.CENTER);
             sub.setPadding(0, a.dp(2), 0, 0);
@@ -485,7 +493,7 @@ final class FriendsScreen implements Social.Listener {
     private void renderProfilePlaylists(List<UserPlaylists.Playlist> myPls, SpotifySync.Snapshot spSnap) {
         StringBuilder sig = new StringBuilder();
         for (UserPlaylists.Playlist p : myPls) sig.append(p.id).append(':').append(p.tracks.size()).append(';');
-        if (spSnap != null) for (SpotifySync.Entity e : spSnap.playlists) sig.append(e.uri).append(';');
+        if (spSnap != null) for (SpotifySync.Entity e : spSnap.playlists) sig.append(e.uri).append(':').append(e.count).append(';');
         if (sig.toString().equals(plSig) && !dirty) return;
         plSig = sig.toString();
         playlistsBox.removeAllViews();
@@ -509,7 +517,7 @@ final class FriendsScreen implements Social.Listener {
         row.setPadding(0, a.dp(10), 0, a.dp(2));
         int w = 132;
         for (final UserPlaylists.Playlist up : myPls) {
-            String sub = up.isBlend ? ("Blend · " + up.blendMatchPct + "%") : (up.tracks.size() + " треков");
+            String sub = up.isBlend ? ("Blend · " + up.blendMatchPct + "%") : (up.tracks.size() + " " + UiKit.tracksWord(up.tracks.size()));
             View c = UiKit.coverCard(a, up.coverArt(), up.name, sub, w, v -> a.openUserPlaylist(up));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(a.dp(w), ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, a.dp(12), 0);
@@ -518,6 +526,7 @@ final class FriendsScreen implements Social.Listener {
         if (hasSp) {
             for (final SpotifySync.Entity e : spSnap.playlists) {
                 String sub = e.owner.isEmpty() ? "Spotify" : e.owner;
+                if (e.count > 0) sub = sub + " · " + e.count + " " + UiKit.tracksWord(e.count);
                 View c = UiKit.coverCard(a, e.art, e.name, sub, w, v -> a.openSpotifyPlaylist(e));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(a.dp(w), ViewGroup.LayoutParams.WRAP_CONTENT);
                 lp.setMargins(0, 0, a.dp(12), 0);
@@ -528,13 +537,44 @@ final class FriendsScreen implements Social.Listener {
         playlistsBox.addView(hsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
+    static void bindFriendAvatar(MainActivity a, android.widget.FrameLayout wrap, String name,
+                                 Social.Friend f, int sizeDp, int dotBg, boolean showDot, boolean online) {
+        wrap.removeAllViews();
+        int px = a.dp(sizeDp);
+        Social.FriendProfile fp = f == null ? null : f.profile;
+        if (fp != null && fp.avatarBmp != null && !fp.avatarBmp.isRecycled()) {
+            ImageView iv = new ImageView(a);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setImageBitmap(fp.avatarBmp);
+            UiKit.round(a, iv, sizeDp / 2f);
+            wrap.addView(iv, new android.widget.FrameLayout.LayoutParams(px, px));
+        } else {
+            int col = (fp != null && fp.avatarColor != 0)
+                    ? fp.avatarColor
+                    : Social.AVATAR_COLORS[Math.abs((f == null ? name : f.id).hashCode()) % Social.AVATAR_COLORS.length];
+            double lum = (0.299 * Color.red(col) + 0.587 * Color.green(col) + 0.114 * Color.blue(col)) / 255.0;
+            TextView av = UiKit.tv(a, initial(name), Math.max(14f, sizeDp * 0.40f), lum > 0.65 ? UiKit.BLACK : Color.WHITE, Fonts.uiBold());
+            av.setGravity(Gravity.CENTER);
+            av.setBackground(UiKit.circle(col));
+            wrap.addView(av, new android.widget.FrameLayout.LayoutParams(px, px));
+        }
+        if (showDot) {
+            int d = Math.max(10, Math.round(sizeDp * 0.25f));
+            View fDot = new View(a);
+            fDot.setBackground(UiKit.ring(dotBg, online ? UiKit.GREEN : UiKit.HINT, sizeDp >= 60 ? 2.5f : 2f));
+            wrap.addView(fDot, new android.widget.FrameLayout.LayoutParams(a.dp(d), a.dp(d), Gravity.BOTTOM | Gravity.END));
+        }
+    }
+
     private void openProfileEditMenu() {
-        String[] opts = { "Сменить никнейм", "Сменить аватарку" };
+        String[] opts = { "Сменить никнейм", "Сменить аватарку", "Сохранить бэкап профиля", "Восстановить из бэкапа" };
         new AlertDialog.Builder(a)
                 .setTitle("Редактировать профиль")
                 .setItems(opts, (d, which) -> {
                     if (which == 0) editName();
-                    else openAvatarMenu();
+                    else if (which == 1) openAvatarMenu();
+                    else if (which == 2) a.exportBackup();
+                    else a.pickBackupFile();
                 })
                 .show();
     }
@@ -589,43 +629,7 @@ final class FriendsScreen implements Social.Listener {
     }
 
     private void showFriendProfile(final Social.Friend f) {
-        Social.Presence p = f.presence;
-        boolean online = p != null && p.online();
-        String title = displayName(f) + (online ? " · в сети" : " · не в сети");
-        StringBuilder msg = new StringBuilder();
-        if (online && p.track != null && !p.track.id.isEmpty()) {
-            msg.append("Сейчас слушает: ").append(p.track.title).append(" — ").append(p.track.artists).append("\n\n");
-        }
-        Social.FriendProfile fp = f.profile;
-        if (fp == null) {
-            msg.append("Профиль друга синхронизируется, когда он зайдёт в сеть.");
-        } else {
-            if (fp.showTaste && !fp.topArtists.isEmpty()) {
-                msg.append("Предпочтения:\n");
-                for (int i = 0; i < fp.topArtists.size(); i++) {
-                    if (i > 0) msg.append(", ");
-                    msg.append(fp.topArtists.get(i));
-                }
-                msg.append("\n\n");
-            }
-            if (fp.showPlaylists && !fp.playlists.isEmpty()) {
-                msg.append("Плейлисты (").append(fp.playlists.size()).append("):\n");
-                for (UserPlaylists.Playlist pl : fp.playlists) {
-                    msg.append("• ").append(pl.name).append(" (").append(pl.tracks.size()).append(")\n");
-                }
-            }
-        }
-        new AlertDialog.Builder(a)
-                .setTitle(title)
-                .setMessage(msg.toString().trim())
-                .setPositiveButton("Пригласить слушать", (d, w) -> {
-                    boolean ok = Social.get(a).inviteToGroup(f.id);
-                    if (ok) a.toast("Приглашение отправлено: " + displayName(f));
-                    refresh();
-                })
-                .setNeutralButton("Создать Blend", (d, w) -> createBlendWith(f))
-                .setNegativeButton("Закрыть", null)
-                .show();
+        a.openFriendProfile(f);
     }
 
     private static String displayName(Social.Friend f) {
@@ -637,6 +641,7 @@ final class FriendsScreen implements Social.Listener {
     void refresh() {
         Social s = Social.get(a);
         onlineDot.setBackground(UiKit.ring(UiKit.ELEV, s.isConnected() ? UiKit.GREEN : UiKit.HINT, 2.5f));
+        if (connStatusTv != null) connStatusTv.setVisibility(s.isConnected() ? View.GONE : View.VISIBLE);
         nameTv.setText(s.myName());
         idTv.setText("ID: " + Social.formatId(s.myId()));
         updateAvatarView(s.myName());
@@ -661,7 +666,9 @@ final class FriendsScreen implements Social.Listener {
             reqBox.removeAllViews();
             if (!reqs.isEmpty()) {
                 reqBox.setVisibility(View.VISIBLE);
-                reqBox.addView(sectionTitle("Заявки в друзья"));
+                reqBox.setBackground(UiKit.gd(a, UiKit.ELEV, ThemeEngine.current().cardRadiusDp));
+                reqBox.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
+                reqBox.addView(sectionTitle("Заявки в друзья · " + reqs.size()));
                 for (Social.Request r : reqs) {
                     LinearLayout row = new LinearLayout(a);
                     row.setOrientation(LinearLayout.HORIZONTAL);
@@ -683,6 +690,33 @@ final class FriendsScreen implements Social.Listener {
             }
         }
 
+        // ---- исходящие заявки
+        List<String> outs = s.outgoing();
+        StringBuilder os = new StringBuilder();
+        for (String oid : outs) os.append(oid).append(';');
+        if (!os.toString().equals(outSig) || dirty) {
+            outSig = os.toString();
+            outBox.removeAllViews();
+            if (!outs.isEmpty()) {
+                TextView ot = UiKit.tv(a, "Ожидают ответа:", 11.5f, UiKit.SUB, Fonts.uiBold());
+                ot.setPadding(0, a.dp(10), 0, a.dp(2));
+                outBox.addView(ot);
+                for (final String oid : outs) {
+                    LinearLayout row = new LinearLayout(a);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(0, a.dp(6), 0, 0);
+                    row.addView(UiKit.tv(a, Social.formatId(oid), 13.5f, UiKit.TEXT, Fonts.uiRegular()),
+                            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    row.addView(btn("Повторить", UiKit.WHITE12, UiKit.TEXT, () -> s.resendOutgoing(oid)));
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    clp.setMargins(a.dp(6), 0, 0, 0);
+                    row.addView(btn("✕", UiKit.WHITE12, UiKit.SUB, () -> { s.cancelOutgoing(oid); refresh(); }), clp);
+                    outBox.addView(row);
+                }
+            }
+        }
+
         // ---- друзья
         List<Social.Friend> fs = s.friends();
         StringBuilder fsn = new StringBuilder();
@@ -691,7 +725,10 @@ final class FriendsScreen implements Social.Listener {
             Social.Presence p = f.presence;
             if (p != null) fsn.append(p.online()).append('|').append(p.playing).append('|')
                     .append(p.track == null ? "" : p.track.id).append('|').append(p.room).append('|').append(p.name);
-            if (f.profile != null) fsn.append("|pf=").append(f.profile.updatedAt).append(':').append(f.profile.playlists.size());
+            if (f.profile != null) fsn.append("|pf=").append(f.profile.updatedAt)
+                    .append(':').append(f.profile.playlists.size())
+                    .append(':').append(f.profile.avatarColor)
+                    .append(':').append(f.profile.avatarB64.length());
             fsn.append(';');
         }
         fsn.append("host=").append(s.isHost()).append(";guest=").append(s.isGuest()).append(';');
@@ -714,14 +751,8 @@ final class FriendsScreen implements Social.Listener {
                 Social.Presence p = f.presence;
                 boolean fOnline = p != null && p.online();
                 android.widget.FrameLayout fAvWrap = new android.widget.FrameLayout(a);
-                TextView av = UiKit.tv(a, initial(displayName(f)), 16f, Color.WHITE, Fonts.uiBold());
-                av.setGravity(Gravity.CENTER);
-                av.setBackground(UiKit.circle(0xFF5A7D9A));
-                fAvWrap.addView(av, new android.widget.FrameLayout.LayoutParams(a.dp(38), a.dp(38)));
-                View fDot = new View(a);
-                fDot.setBackground(UiKit.ring(UiKit.ELEV, fOnline ? UiKit.GREEN : UiKit.HINT, 2f));
-                fAvWrap.addView(fDot, new android.widget.FrameLayout.LayoutParams(a.dp(12), a.dp(12), Gravity.BOTTOM | Gravity.END));
-                top.addView(fAvWrap, new LinearLayout.LayoutParams(a.dp(38), a.dp(38)));
+                bindFriendAvatar(a, fAvWrap, displayName(f), f, 40, UiKit.ELEV, true, fOnline);
+                top.addView(fAvWrap, new LinearLayout.LayoutParams(a.dp(40), a.dp(40)));
                 LinearLayout c = new LinearLayout(a);
                 c.setOrientation(LinearLayout.VERTICAL);
                 c.setPadding(a.dp(10), 0, 0, 0);
@@ -917,8 +948,9 @@ final class FriendsScreen implements Social.Listener {
             tt.setSingleLine(true);
             tt.setEllipsize(android.text.TextUtils.TruncateAt.END);
             c.addView(tt);
+            int itCnt = it.tracks == null ? 0 : it.tracks.size();
             String sub = "playlist".equals(it.kind)
-                    ? (it.tracks == null ? 0 : it.tracks.size()) + " треков · от " + fromName
+                    ? itCnt + " " + UiKit.tracksWord(itCnt) + " · от " + fromName
                     : "от " + fromName + " · слушаем вместе";
             c.addView(UiKit.tv(a, sub, 12f, UiKit.SUB, Fonts.uiRegular()));
             top.addView(c, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -965,17 +997,16 @@ final class FriendsScreen implements Social.Listener {
     }
 
     private static String plural(int n, String one, String few, String many) {
-        int m100 = n % 100, m10 = n % 10;
-        if (m100 >= 11 && m100 <= 14) return many;
-        if (m10 == 1) return one;
-        if (m10 >= 2 && m10 <= 4) return few;
-        return many;
+        return UiKit.plural(n, one, few, many);
     }
 
     // ------------------------------------------------------------ Social.Listener
 
     @Override public void onSocialChanged() {
-        if (a.resumed) refresh();
+        if (a.resumed) {
+            refresh();
+            a.refreshFriendProfile();
+        }
     }
 
     @Override public void onSocialToast(String msg) {

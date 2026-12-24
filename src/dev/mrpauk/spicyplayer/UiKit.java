@@ -157,6 +157,64 @@ final class UiKit {
         return s + " с";
     }
 
+    static String plural(long n, String one, String few, String many) {
+        long abs = Math.abs(n);
+        int m100 = (int) (abs % 100), m10 = (int) (abs % 10);
+        if (m100 >= 11 && m100 <= 14) return many;
+        if (m10 == 1) return one;
+        if (m10 >= 2 && m10 <= 4) return few;
+        return many;
+    }
+
+    static String tracksWord(long n) {
+        return plural(n, "трек", "трека", "треков");
+    }
+
+    static String listenersWord(long n) {
+        return plural(n, "слушатель", "слушателя", "слушателей");
+    }
+
+    static String followersWord(long n) {
+        return plural(n, "подписчик", "подписчика", "подписчиков");
+    }
+
+    /** 859471 → «859 471» (неразрывный пробел, чтобы число не рвалось по строкам). */
+    static String fmtNum(long n) {
+        String s = String.valueOf(n);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            if (i > 0 && (s.length() - i) % 3 == 0) sb.append('\u00A0');
+            sb.append(s.charAt(i));
+        }
+        return sb.toString();
+    }
+
+    /** 1620000 → «1.6 млн», 860400 → «860 тыс.». */
+    static String fmtCompact(long n) {
+        if (n >= 1_000_000) return String.format(java.util.Locale.US, "%.1f млн", n / 1_000_000.0);
+        if (n >= 1000) return (n / 1000) + " тыс.";
+        return String.valueOf(n);
+    }
+
+    /** Честная подпись для карточки исполнителя (без вводящих в заблуждение «1 трек»). */
+    static String artistSub(SpotifyApi.ArtistOverview ov, boolean compact) {
+        if (ov != null) {
+            if (ov.monthlyListeners > 0) {
+                if (compact) return fmtCompact(ov.monthlyListeners);
+                return ov.monthlyListeners >= 1000
+                        ? (fmtCompact(ov.monthlyListeners) + " слушателей")
+                        : (ov.monthlyListeners + " " + listenersWord(ov.monthlyListeners));
+            }
+            if (ov.followers > 0) {
+                if (compact) return fmtCompact(ov.followers);
+                return ov.followers >= 1000
+                        ? (fmtCompact(ov.followers) + " подписчиков")
+                        : (ov.followers + " " + followersWord(ov.followers));
+            }
+        }
+        return "Исполнитель";
+    }
+
     static long totalMs(List<Track> list) {
         long t = 0;
         if (list != null) for (Track x : list) if (x != null && x.durationMs > 0) t += x.durationMs;
@@ -172,7 +230,7 @@ final class UiKit {
 
     static TextView chip(MainActivity a, String label, boolean active, float sp) {
         TextView t = tv(a, label, sp, active ? ACCENT_TEXT : TEXT, active ? Fonts.uiBold() : Fonts.uiRegular());
-        t.setBackground(gd(a, active ? GREEN : CARD, 18f));
+        t.setBackground(gd(a, active ? GREEN : CARD, ThemeEngine.current().chipRadiusDp));
         t.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
         t.setSingleLine(true);
         t.setClickable(true);
@@ -182,7 +240,7 @@ final class UiKit {
     static void styleChip(TextView chip, boolean active) {
         chip.setTextColor(active ? ACCENT_TEXT : TEXT);
         chip.setTypeface(active ? Fonts.uiBold() : Fonts.uiRegular());
-        chip.setBackground(gd(chip.getContext(), active ? GREEN : CARD, 18f));
+        chip.setBackground(gd(chip.getContext(), active ? GREEN : CARD, ThemeEngine.current().chipRadiusDp));
     }
 
     /** Заголовок секции: слева крупный текст, справа (опционально) ссылка «Показать все». */
@@ -211,6 +269,11 @@ final class UiKit {
     /** Карточка-картинка с обложкой; клик — открыть/включить. */
     static LinearLayout coverCard(MainActivity a, String artUrl, String title, String sub, float widthDp,
                                   View.OnClickListener click) {
+        return coverCard(a, artUrl, title, sub, widthDp, false, click);
+    }
+
+    static LinearLayout coverCard(MainActivity a, String artUrl, String title, String sub, float widthDp,
+                                  boolean roundArt, View.OnClickListener click) {
         LinearLayout card = new LinearLayout(a);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setClickable(true);
@@ -218,17 +281,19 @@ final class UiKit {
         ImageView art = new ImageView(a);
         art.setScaleType(ImageView.ScaleType.CENTER_CROP);
         art.setBackgroundColor(ART_PLACEHOLDER);
-        round(a, art, 6f);
+        round(a, art, roundArt ? widthDp / 2f : Math.min(ThemeEngine.current().coverRadiusDp, 12f));
         card.addView(art, new LinearLayout.LayoutParams(dp(a, widthDp), dp(a, widthDp)));
         ArtLoader.load(a, art, artUrl);
         TextView t = tv(a, title, 14f, TEXT, Fonts.uiBold());
         t.setSingleLine(true);
         t.setEllipsize(TextUtils.TruncateAt.END);
+        t.setGravity(roundArt ? Gravity.CENTER_HORIZONTAL : Gravity.START);
         t.setPadding(0, dp(a, 8), 0, 0);
         card.addView(t, new LinearLayout.LayoutParams(dp(a, widthDp), ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView s = tv(a, sub == null ? "" : sub, 12.5f, SUB, Fonts.uiRegular());
         s.setSingleLine(true);
         s.setEllipsize(TextUtils.TruncateAt.END);
+        s.setGravity(roundArt ? Gravity.CENTER_HORIZONTAL : Gravity.START);
         s.setPadding(0, dp(a, 3), 0, 0);
         card.addView(s, new LinearLayout.LayoutParams(dp(a, widthDp), ViewGroup.LayoutParams.WRAP_CONTENT));
         return card;
@@ -258,7 +323,7 @@ final class UiKit {
         ImageView art = new ImageView(a);
         art.setScaleType(ImageView.ScaleType.CENTER_CROP);
         art.setBackgroundColor(ART_PLACEHOLDER);
-        round(a, art, 4f);
+        round(a, art, Math.min(ThemeEngine.current().coverRadiusDp, 8f));
         row.addView(art, new LinearLayout.LayoutParams(dp(a, 46), dp(a, 46)));
         ArtLoader.load(a, art, t.art);
 

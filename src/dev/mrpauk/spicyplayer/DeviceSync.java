@@ -46,6 +46,8 @@ public final class DeviceSync {
 
     private static final String TAG = "SpicyPlayer";
     public static final int DEFAULT_MAX_MB = 512;
+    public static final int SCOPE_RECS_PLAYLISTS = 0;
+    public static final int SCOPE_PLAYLISTS_ONLY = 1;
     private static final int KEEP_RECENT = 15;
     private static final int MAX_WORKERS = 1;
     private static final long FAIL_TTL_MS = 30 * 60 * 1000L;
@@ -92,6 +94,15 @@ public final class DeviceSync {
     private DeviceSync(Context app) {
         this.app = app;
         this.sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        // Одноразовый сброс старой слепой автоскачки: теперь качаем только после согласия пользователя
+        if (sp.getInt("dl_policy_ver", 1) < 2) {
+            sp.edit()
+                    .putInt("dl_policy_ver", 2)
+                    .putBoolean("auto_download", false)
+                    .putBoolean("ask_before_dl", true)
+                    .putString("last_asked_sig", "")
+                    .apply();
+        }
         AtomicInteger n = new AtomicInteger();
         this.pool = Executors.newFixedThreadPool(MAX_WORKERS, r -> {
             Thread t = new Thread(r, "SpicyDeviceSync-w" + n.incrementAndGet());
@@ -176,7 +187,7 @@ public final class DeviceSync {
         t.start();
     }
 
-    /** Автозагрузка всей библиотеки в фоне: по умолчанию выключена, чтобы не забивать память телефона (треки стримятся). */
+    /** Автозагрузка в фоне: по умолчанию выключена, пока пользователь явно не разрешит. */
     public boolean isAutoDownloadEnabled() {
         return sp.getBoolean("auto_download", false);
     }
@@ -184,6 +195,139 @@ public final class DeviceSync {
     public void setAutoDownloadEnabled(boolean on) {
         sp.edit().putBoolean("auto_download", on).apply();
         kick();
+    }
+
+    /** Спрашивать ли пользователя перед скачиванием новых треков из плейлистов/рекомендаций. */
+    public boolean isAskBeforeDownload() {
+        return sp.getBoolean("ask_before_dl", true);
+    }
+
+    public void setAskBeforeDownload(boolean on) {
+        sp.edit().putBoolean("ask_before_dl", on).apply();
+    }
+
+    /** Что качать в оффлайн: 0 — рекомендации + плейлисты + их артисты; 1 — только плейлисты и лайки + их артисты. */
+    public int getDownloadScope() {
+        return sp.getInt("dl_scope", SCOPE_RECS_PLAYLISTS);
+    }
+
+    public void setDownloadScope(int scope) {
+        sp.edit().putInt("dl_scope", scope == SCOPE_PLAYLISTS_ONLY ? SCOPE_PLAYLISTS_ONLY : SCOPE_RECS_PLAYLISTS).apply();
+        kick();
+    }
+
+    public String scopeLabel() {
+        return getDownloadScope() == SCOPE_PLAYLISTS_ONLY
+                ? "Плейлисты + лайки (и их артисты)"
+                : "Рекомендации + плейлисты (и их артисты)";
+    }
+
+    public boolean shouldPromptSig(String sig) {
+        if (!isAskBeforeDownload() || sig == null || sig.isEmpty()) return false;
+        return !sig.equals(sp.getString("last_asked_sig", ""));
+    }
+
+    public void markPromptedSig(String sig) {
+        sp.edit().putString("last_asked_sig", sig == null ? "" : sig).apply();
+    }
+
+    private static String normArtist(String name) {
+        return name == null ? "" : name.trim().toLowerCase();
+    }
+
+    /**
+     * Белый список автозагрузки: только треки из рекомендаций, плейлистов, лайков
+     * и треки артистов, которые встречаются в этих плейлистах/рекомендациях.
+     * Случайные «проходящие» артисты из spotify_tracks.json и старого recent не скачиваются.
+     */
+    public List<Track> buildAllowedTracks() {
+        int scope = getDownloadScope();
+        LinkedHashMap<String, Track> out = new LinkedHashMap<>();
+        Set<String> allowedArtists = new HashSet<>();
+
+        List<Track> liked = Store.getLiked(app);
+        for (Track t : liked) {
+            addWanted(out, t);
+            String na = t == null ? "" : normArtist(t.artistMain());
+            if (!na.isEmpty()) allowedArtists.add(na);
+        }
+
+        for (UserPlaylists.Playlist p : UserPlaylists.getAll(app)) {
+            if (p == null || p.tracks == null) continue;
+            for (Track t : p.tracks) {
+                addWanted(out, t);
+                String na = t == null ? "" : normArtist(t.artistMain());
+                if (!na.isEmpty()) allowedArtists.add(na);
+            }
+        }
+
+        if (scope == SCOPE_RECS_PLAYLISTS) {
+            for (Recs.Shelf sh : RecsStore.load(app)) {
+                if (sh == null || sh.tracks == null) continue;
+                for (Track t : sh.tracks) {
+                    addWanted(out, t);
+                    String na = t == null ? "" : normArtist(t.artistMain());
+                    if (!na.isEmpty()) allowedArtists.add(na);
+                }
+            }
+        }
+
+        if (!allowedArtists.isEmpty()) {
+            for (Track t : Store.getRecent(app)) {
+                if (t != null && allowedArtists.contains(normArtist(t.artistMain()))) addWanted(out, t);
+            }
+            for (Track t : SpotifySync.savedTracks(app)) {
+                if (t != null && allowedArtists.contains(normArtist(t.artistMain()))) addWanted(out, t);
+            }
+            for (Track t : Store.getShared(app)) {
+                if (t != null && allowedArtists.contains(normArtist(t.artistMain()))) addWanted(out, t);
+            }
+        }
+        return new ArrayList<>(out.values());
+    }
+
+    /** Треки из белого списка (рекомендации/плейлисты/их артисты), которых ещё нет на устройстве. */
+    public List<Track> pendingPreferredTracks() {
+        Set<String> have = haveIds(LocalLibrary.dir(app));
+        List<Track> out = new ArrayList<>();
+        for (Track t : buildAllowedTracks()) {
+            if (t != null && t.id != null && !t.id.isEmpty() && !have.contains(t.id)) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    /** Удалить файлы, которых нет в плейлистах/рекомендациях/лайках и нет у их артистов (в т.ч. старые сироты). */
+    public int[] cleanupNonPreferred() {
+        Set<String> keep = new HashSet<>();
+        for (Track t : buildAllowedTracks()) {
+            if (t != null && t.id != null) keep.add(t.id);
+        }
+        synchronized (lock) {
+            keep.addAll(active.keySet());
+            keep.addAll(manualQueue.keySet());
+        }
+        int removed = 0;
+        long freed = 0;
+        File[] fs = LocalLibrary.dir(app).listFiles();
+        if (fs != null) {
+            for (File f : fs) {
+                String nm = f.getName();
+                if (!nm.endsWith(LocalLibrary.EXT)) continue;
+                String id = nm.substring(0, nm.length() - LocalLibrary.EXT.length());
+                if (keep.contains(id)) continue;
+                long len = f.length();
+                if (f.delete()) {
+                    removed++;
+                    freed += len;
+                    evicted.remove(id);
+                }
+            }
+        }
+        saveEvicted();
+        kick();
+        return new int[]{removed, (int) (freed / (1024L * 1024L))};
     }
 
     /** Скачать конкретный трек вручную для оффлайна (даже если автозагрузка выключена). */
@@ -297,12 +441,7 @@ public final class DeviceSync {
             for (Track t : manualQueue.values()) addWanted(wantedMap, t);
         }
         if (isAutoDownloadEnabled()) {
-            List<Track> spot = SpotifySync.savedTracks(app);
-            List<Track> shared = Store.getShared(app);
-            for (Track t : recent) addWanted(wantedMap, t);
-            for (Track t : liked) addWanted(wantedMap, t);
-            for (Track t : spot) addWanted(wantedMap, t);
-            for (Track t : shared) addWanted(wantedMap, t);
+            for (Track t : buildAllowedTracks()) addWanted(wantedMap, t);
         }
         List<Track> wanted = new ArrayList<>(wantedMap.values());
         List<String> recentIds = ids(recent);

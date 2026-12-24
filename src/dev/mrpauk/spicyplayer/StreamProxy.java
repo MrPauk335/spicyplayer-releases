@@ -96,6 +96,16 @@ public final class StreamProxy {
         throw lastErr != null ? lastErr : new IOException("аудио-поток не найден");
     }
 
+    /** Инвалидировать кэшированную ссылку для трека (например, после ошибки воспроизведения/403). */
+    public void invalidate(Track t) {
+        if (t == null) return;
+        String tk = (t.id != null && !t.id.isEmpty()) ? t.id : (t.artists + "|" + t.title);
+        byTrack.remove(tk);
+        for (Map.Entry<String, Entry> e : entries.entrySet()) {
+            if (tk.equals(e.getValue().trackKey)) entries.remove(e.getKey());
+        }
+    }
+
     private void pruneExpired() {
         long now = System.currentTimeMillis();
         if (entries.size() > 16) {

@@ -116,11 +116,7 @@ final class HomeScreen {
     }
 
     private static String trackWord(int n) {
-        int m100 = n % 100, m10 = n % 10;
-        if (m100 >= 11 && m100 <= 14) return "треков";
-        if (m10 == 1) return "трек";
-        if (m10 >= 2 && m10 <= 4) return "трека";
-        return "треков";
+        return UiKit.tracksWord(n);
     }
 
     private static String pendingWord(int n) {
@@ -181,7 +177,7 @@ final class HomeScreen {
             if (th.hasHomeModule("albums")) addAlbums(all);
         }
         if (filter == 3) {
-            addArtists(all);
+            addArtists();
         }
     }
 
@@ -239,6 +235,7 @@ final class HomeScreen {
 
         for (final Recs.Shelf s : recs) {
             if (s.tracks.isEmpty()) continue;
+            if (s.tracks.size() < 2 && recs.size() > 1) continue;
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             hlp.setMargins(0, a.dp(18), 0, 0);
             bodyBox.addView(UiKit.sectionHeader(a, s.title, null, null), hlp);
@@ -349,7 +346,12 @@ final class HomeScreen {
                     List<String> ids = new ArrayList<>();
                     for (Recs.Shelf s : fs) for (Track t : s.tracks) ids.add(t.id);
                     RecsStore.addShown(a, ids);
-                    if (user) a.toast("Лента обновлена");
+                    if (user) {
+                        a.toast("Лента обновлена");
+                        List<Track> recTracks = new ArrayList<>();
+                        for (Recs.Shelf s : fs) recTracks.addAll(s.tracks);
+                        a.promptDownloadTracks("Обновлённые рекомендации", recTracks, false);
+                    }
                 } else if (user) {
                     a.toast("Не удалось обновить ленту — проверь сеть");
                 }
@@ -414,20 +416,25 @@ final class HomeScreen {
         Tile tLocal = new Tile();
         tLocal.label = "На устройстве";
         tLocal.art = "";
-        for (Track t : all) if (LocalLibrary.has(a, t.id)) { tLocal.art = t.art; tLocal.fallbackIcon = R.drawable.sp_ic_download; break; }
+        for (Track t : a.localTracks()) {
+            if (t.art != null && !t.art.isEmpty()) { tLocal.art = t.art; break; }
+        }
         tLocal.fallbackColor = 0xFF1E5B36;
         tLocal.fallbackIcon = R.drawable.sp_ic_download;
         tLocal.click = a::openLocalPage;
         tiles.add(tLocal);
 
         // топ-артисты из библиотеки
+        final List<Track> libraryAll = a.mergedLibrary();
         Map<String, String> artistArt = new LinkedHashMap<>();
         Map<String, List<Track>> artistTracks = new LinkedHashMap<>();
         for (Track t : all) {
             String an = t.artistMain();
             if (an == null || an.isEmpty()) continue;
             if (!artistArt.containsKey(an)) {
-                artistArt.put(an, t.art);
+                SpotifyApi.ArtistOverview ov = ArtistPreloader.getCached(a, an);
+                String av = (ov != null && ov.avatar != null && !ov.avatar.isEmpty()) ? ov.avatar : t.art;
+                artistArt.put(an, av);
                 artistTracks.put(an, new ArrayList<>());
             }
             artistTracks.get(an).add(t);
@@ -441,7 +448,11 @@ final class HomeScreen {
             at.art = artistArt.get(an);
             at.fallbackIcon = R.drawable.encore_icon_mic;
             at.fallbackColor = 0xFF3B3B4F;
-            final List<Track> known = artistTracks.get(an);
+            final List<Track> known = new ArrayList<>();
+            for (Track t : libraryAll) {
+                if (t != null && an.equalsIgnoreCase(t.artistMain())) known.add(t);
+            }
+            if (known.isEmpty()) known.addAll(artistTracks.get(an));
             final String art = at.art;
             at.click = () -> a.openArtistPage(an, art, known);
             tiles.add(at);
@@ -453,21 +464,24 @@ final class HomeScreen {
             Map<String, List<Track>> albums = new LinkedHashMap<>();
             for (Track t : all) {
                 if (t.album == null || t.album.isEmpty()) continue;
-                if (!albums.containsKey(t.album)) albums.put(t.album, new ArrayList<>());
-                albums.get(t.album).add(t);
+                String aKey = albumGroupKey(t);
+                if (!albums.containsKey(aKey)) albums.put(aKey, new ArrayList<>());
+                albums.get(aKey).add(t);
             }
             int nAlb = 0;
-            for (final String alb : albums.keySet()) {
+            for (final String aKey : albums.keySet()) {
                 if (tiles.size() >= 8 || nAlb >= 2) break;
-                List<Track> at = albums.get(alb);
+                List<Track> at = albums.get(aKey);
+                final String alb = at.get(0).album;
                 Tile al = new Tile();
                 al.label = alb;
                 al.art = at.get(0).art;
                 al.fallbackColor = 0xFF333333;
-                final String artist = at.get(0).artists;
+                final String artist = at.get(0).artistMain();
                 final String art = al.art;
                 final List<Track> known = at;
-                al.click = () -> a.openAlbumPage(alb, artist, art, known);
+                final String albUri = firstAlbumUri(at);
+                al.click = () -> a.openAlbumPage(alb, artist, art, known, albUri);
                 tiles.add(al);
                 nAlb++;
             }
@@ -626,8 +640,9 @@ final class HomeScreen {
         final Map<String, List<Track>> albums = new LinkedHashMap<>();
         for (Track t : all) {
             if (t.album == null || t.album.isEmpty()) continue;
-            if (!albums.containsKey(t.album)) albums.put(t.album, new ArrayList<>());
-            albums.get(t.album).add(t);
+            String aKey = albumGroupKey(t);
+            if (!albums.containsKey(aKey)) albums.put(aKey, new ArrayList<>());
+            albums.get(aKey).add(t);
         }
         if (albums.isEmpty()) return;
         LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -640,12 +655,14 @@ final class HomeScreen {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, a.dp(12), 0, 0);
         int w = 142, cnt = 0;
-        for (final String alb : albums.keySet()) {
+        for (final String aKey : albums.keySet()) {
             if (cnt >= 10) break;
-            final List<Track> at = albums.get(alb);
-            final String artist = at.get(0).artists;
+            final List<Track> at = albums.get(aKey);
+            final String alb = at.get(0).album;
+            final String artist = at.get(0).artistMain();
             final String art = at.get(0).art;
-            View card = UiKit.coverCard(a, art, alb, artist, w, v -> a.openAlbumPage(alb, artist, art, at));
+            final String albUri = firstAlbumUri(at);
+            View card = UiKit.coverCard(a, art, alb, artist, w, v -> a.openAlbumPage(alb, artist, art, at, albUri));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(a.dp(w), ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, a.dp(12), 0);
             row.addView(card, lp);
@@ -657,19 +674,10 @@ final class HomeScreen {
 
     // ---- «Артисты»
 
-    private void addArtists(List<Track> all) {
-        final Map<String, List<Track>> map = new LinkedHashMap<>();
-        Map<String, String> arts = new LinkedHashMap<>();
-        for (Track t : all) {
-            String an = t.artistMain();
-            if (an == null || an.isEmpty()) continue;
-            if (!map.containsKey(an)) {
-                map.put(an, new ArrayList<>());
-                arts.put(an, t.art);
-            }
-            map.get(an).add(t);
-        }
-        if (map.isEmpty()) return;
+    private void addArtists() {
+        List<TasteProfile.ArtistScore> top = TasteProfile.topArtists(a, 16);
+        if (top.isEmpty()) return;
+        final List<Track> libAll = a.mergedLibrary();
         LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         shlp.setMargins(0, a.dp(22), 0, 0);
         bodyBox.addView(UiKit.sectionHeader(a, "Твои исполнители", null, null), shlp);
@@ -678,17 +686,46 @@ final class HomeScreen {
         LinearLayout row = new LinearLayout(a);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, a.dp(12), 0, 0);
-        int w = 142;
-        for (final String an : map.keySet()) {
-            final List<Track> known = map.get(an);
-            final String art = arts.get(an);
-            View card = UiKit.coverCard(a, art, an, known.size() + " " + trackWord(known.size()), w, v -> a.openArtistPage(an, art, known));
+        int w = 132;
+        for (final TasteProfile.ArtistScore ar : top) {
+            final List<Track> known = new ArrayList<>();
+            String artistUri = "";
+            for (Track t : libAll) {
+                if (t == null) continue;
+                if (ar.name.equalsIgnoreCase(t.artistMain())) {
+                    known.add(t);
+                    if (artistUri.isEmpty() && t.artistUri != null && !t.artistUri.isEmpty()) artistUri = t.artistUri;
+                }
+            }
+            SpotifyApi.ArtistOverview ov = ArtistPreloader.getCached(a, ar.name);
+            final String avatar = (ov != null && ov.avatar != null && !ov.avatar.isEmpty()) ? ov.avatar : ar.art;
+            final String sub = UiKit.artistSub(ov, false);
+            final String uriFinal = artistUri;
+            View card = UiKit.coverCard(a, avatar, ar.name, sub, w, true,
+                    v -> {
+                        if (!uriFinal.isEmpty()) a.openArtistPage(ar.name, avatar, known, uriFinal);
+                        else a.openArtistPage(ar.name, avatar, known);
+                    });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(a.dp(w), ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, a.dp(12), 0);
             row.addView(card, lp);
         }
         hsv.addView(row);
         bodyBox.addView(hsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private static String albumGroupKey(Track t) {
+        String alb = t.album == null ? "" : t.album.trim().toLowerCase(java.util.Locale.ROOT);
+        String art = t.artistMain() == null ? "" : t.artistMain().trim().toLowerCase(java.util.Locale.ROOT);
+        return alb + "|" + art;
+    }
+
+    private static String firstAlbumUri(List<Track> list) {
+        if (list == null) return "";
+        for (Track t : list) {
+            if (t != null && t.albumUri != null && !t.albumUri.isEmpty()) return t.albumUri;
+        }
+        return "";
     }
 
     private static List<Track> mergeUnique(List<Track> a1, List<Track> a2) {

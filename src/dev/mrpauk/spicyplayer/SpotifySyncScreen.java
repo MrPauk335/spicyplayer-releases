@@ -239,8 +239,10 @@ final class SpotifySyncScreen {
         long min = (System.currentTimeMillis() - snap.updatedMs) / 60000L;
         String when = min <= 0 ? "только что" : (min + " мин назад");
         String who = snap.userName.isEmpty() ? "" : snap.userName + " · ";
-        statusTv.setText(who + "обновлено " + when + " · " + snap.sections.size() + " разделов, "
-                + snap.playlists.size() + " плейлистов, " + snap.liked.size() + " лайков");
+        statusTv.setText(who + "обновлено " + when + " · "
+                + snap.sections.size() + " " + UiKit.plural(snap.sections.size(), "раздел", "раздела", "разделов") + ", "
+                + snap.playlists.size() + " " + UiKit.plural(snap.playlists.size(), "плейлист", "плейлиста", "плейлистов") + ", "
+                + snap.liked.size() + " " + UiKit.plural(snap.liked.size(), "лайк", "лайка", "лайков"));
         statusTv.setTextColor(UiKit.SUB);
     }
 
@@ -419,7 +421,7 @@ final class SpotifySyncScreen {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(a.dp(12), 0, 0, 0);
         TextView t = UiKit.tv(a, "Мне нравится в Spotify", 15.5f, UiKit.TEXT, Fonts.uiBold());
-        TextView s = UiKit.tv(a, snap.liked.size() + " " + tracksWord(snap.liked.size()) + " · синхронизировано", 13f, UiKit.SUB, Fonts.uiRegular());
+        TextView s = UiKit.tv(a, snap.liked.size() + " " + UiKit.tracksWord(snap.liked.size()) + " · синхронизировано", 13f, UiKit.SUB, Fonts.uiRegular());
         s.setPadding(0, a.dp(2), 0, 0);
         col.addView(t);
         col.addView(s);
@@ -460,7 +462,9 @@ final class SpotifySyncScreen {
                 ? (e.owner.isEmpty() ? "Плейлист" : "Плейлист · " + e.owner)
                 : (e.isArtist() ? "Исполнитель" : (e.subtitle == null ? "" : e.subtitle));
         if (e.count > 0) {
-            sub = sub + " · " + (e.isArtist() ? followersWord(e.count) : e.count + " " + tracksWord(e.count));
+            sub = sub + " · " + (e.isArtist()
+                    ? (UiKit.fmtNum(e.count) + " " + UiKit.followersWord(e.count))
+                    : (e.count + " " + UiKit.tracksWord(e.count)));
         }
         TextView s = UiKit.tv(a, sub, 13f, UiKit.SUB, Fonts.uiRegular());
         s.setSingleLine(true);
@@ -592,18 +596,10 @@ final class SpotifySyncScreen {
     // =================================================================== words
 
     private static String tracksWord(int n) {
-        int m100 = n % 100, m10 = n % 10;
-        if (m100 >= 11 && m100 <= 14) return "треков";
-        if (m10 == 1) return "трек";
-        if (m10 >= 2 && m10 <= 4) return "трека";
-        return "треков";
+        return UiKit.tracksWord(n);
     }
 
     private static String followersWord(int n) {
-        int m100 = n % 100, m10 = n % 10;
-        if (m100 >= 11 && m100 <= 14) return "подписчиков";
-        if (m10 == 1) return "подписчик";
-        if (m10 >= 2 && m10 <= 4) return "подписчика";
-        return "подписчиков";
+        return UiKit.followersWord(n);
     }
 }

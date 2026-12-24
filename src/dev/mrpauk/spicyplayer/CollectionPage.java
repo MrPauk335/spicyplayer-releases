@@ -42,6 +42,8 @@ final class CollectionPage {
     private List<Track> tracks = new ArrayList<>();
     /** ID пользовательского плейлиста (UserPlaylists), если открыт свой плейлист. */
     String userPlaylistId = null;
+    /** Если плейлист усечён (например >500 треков), полное число треков. */
+    int totalCountOverride = 0;
     private boolean fetchStarted = false;
     private boolean fetchedOnce = false;
     private SpotifyApi.ArtistOverview overview;
@@ -183,7 +185,7 @@ final class CollectionPage {
         // полный профиль исполнителя / все треки альбома — до первой отрисовки,
         // чтобы не запускался старый поиск по названию
         if (KIND_ARTIST.equals(kind)) startArtistOverview();
-        else if (KIND_ALBUM.equals(kind) && !this.albumUri.isEmpty()) startAlbumFetch();
+        else if (KIND_ALBUM.equals(kind)) startAlbumFetch();
         refresh();
     }
 
@@ -231,6 +233,8 @@ final class CollectionPage {
         if (KIND_LIKED.equals(kind) || KIND_RECENT.equals(kind) || KIND_LOCAL.equals(kind)) reloadSilent();
 
         // метаданные
+        boolean artistLoading = KIND_ARTIST.equals(kind) && overview == null && overviewStarted;
+        boolean albumLoading = KIND_ALBUM.equals(kind) && albumStarted && !albumFetched;
         StringBuilder m = new StringBuilder();
         if (KIND_ARTIST.equals(kind)) {
             if (overview != null) {
@@ -239,23 +243,44 @@ final class CollectionPage {
                             .append(listenersWord(overview.monthlyListeners)).append(" в месяц");
                 }
                 if (overview.followers > 0) {
-                    if (m.length() > 0) m.append(" · ");
+                    if (m.length() > 0) m.append("\n");
                     m.append(fmtNum(overview.followers)).append(" ").append(followersWord(overview.followers));
                 }
                 if (m.length() == 0) m.append("Исполнитель");
             } else {
-                m.append(Social.get(a).myName());
-                if (tracks.size() > 0) {
+                m.append(artistLoading ? "Исполнитель · загрузка…" : "Исполнитель");
+            }
+        } else if (KIND_ALBUM.equals(kind)) {
+            if (!subtitle.isEmpty()) m.append(subtitle);
+            if (albumLoading) {
+                if (m.length() > 0) m.append(" · ");
+                m.append("загрузка…");
+            } else if (tracks.size() > 0) {
+                if (m.length() > 0) m.append(" · ");
+                m.append(tracks.size()).append(" ").append(tracksWord(tracks.size()));
+                long tot = UiKit.totalMs(tracks);
+                if (tot > 0) m.append(" · ").append(UiKit.fmtLong(tot));
+            }
+        } else if (KIND_PLAYLIST.equals(kind) && userPlaylistId == null && !subtitle.isEmpty()) {
+            m.append(subtitle);
+            if (tracks.size() > 0) {
+                if (totalCountOverride > tracks.size()) {
+                    m.append(" · показано ").append(tracks.size()).append(" из ").append(totalCountOverride);
+                } else {
                     m.append(" · ").append(tracks.size()).append(" ").append(tracksWord(tracks.size()));
-                    long tot = UiKit.totalMs(tracks);
-                    if (tot > 0) m.append(" · ").append(UiKit.fmtLong(tot));
                 }
+                long tot = UiKit.totalMs(tracks);
+                if (tot > 0) m.append(" · ").append(UiKit.fmtLong(tot));
             }
         } else {
             if (!subtitle.isEmpty()) m.append(subtitle).append(" · ");
             m.append(Social.get(a).myName());
             if (tracks.size() > 0) {
-                m.append(" · ").append(tracks.size()).append(" ").append(tracksWord(tracks.size()));
+                if (totalCountOverride > tracks.size()) {
+                    m.append(" · показано ").append(tracks.size()).append(" из ").append(totalCountOverride);
+                } else {
+                    m.append(" · ").append(tracks.size()).append(" ").append(tracksWord(tracks.size()));
+                }
                 long tot = UiKit.totalMs(tracks);
                 if (tot > 0) m.append(" · ").append(UiKit.fmtLong(tot));
             } else if (!KIND_LOCAL.equals(kind)) {
@@ -274,9 +299,6 @@ final class CollectionPage {
 
         listBox.removeAllViews();
         rightStat.setText("");
-
-        boolean artistLoading = KIND_ARTIST.equals(kind) && overview == null && overviewStarted;
-        boolean albumLoading = KIND_ALBUM.equals(kind) && !albumUri.isEmpty() && albumStarted && !albumFetched;
 
         if (tracks.isEmpty()) {
             if (artistLoading || albumLoading) {
@@ -360,6 +382,18 @@ final class CollectionPage {
             addReleases("Синглы и EP", overview.singles);
             addReleases("Сборники", overview.compilations);
         }
+        if (artistLoading) {
+            TextView moreLoading = UiKit.tv(a, "Загружаем профиль исполнителя…", 12.5f, UiKit.SUB, Fonts.uiRegular());
+            moreLoading.setGravity(Gravity.CENTER);
+            moreLoading.setPadding(0, a.dp(14), 0, a.dp(8));
+            listBox.addView(moreLoading, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        if (albumLoading) {
+            TextView moreLoading = UiKit.tv(a, "Загружаем все треки альбома…", 12.5f, UiKit.SUB, Fonts.uiRegular());
+            moreLoading.setGravity(Gravity.CENTER);
+            moreLoading.setPadding(0, a.dp(14), 0, a.dp(8));
+            listBox.addView(moreLoading, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
         addStatBinder();
     }
 
@@ -398,6 +432,8 @@ final class CollectionPage {
     private void startArtistOverview() {
         if (overviewStarted || overview != null) return;
         SpotifyApi.ArtistOverview cached = ArtistPreloader.getCached(a, title);
+        boolean canUpgradeDeezer = cached != null && cached.id != null && cached.id.startsWith("dz")
+                && a.authToken != null && !a.authToken.isEmpty() && a.isOnline() && !artistUri.startsWith("deezer:artist:");
         if (cached != null) {
             overview = cached;
             if (cached.avatar != null && !cached.avatar.isEmpty()) {
@@ -407,32 +443,42 @@ final class CollectionPage {
             }
             if (!cached.topTracks.isEmpty()) tracks = new ArrayList<>(cached.topTracks);
             refresh();
-            return;
+            if (!canUpgradeDeezer) return;
         }
         final String token = a.authToken;
-        if (token == null || token.isEmpty()) {
-            // токен ещё не пойман WebView (первые секунды после запуска) — попробуем позже
-            scheduleArtistRetry();
-            return;
-        }
+        if (!a.isOnline()) return;
         overviewStarted = true;
+        final boolean useDeezerOnly = artistUri.startsWith("deezer:artist:") || token == null || token.isEmpty();
         new Thread(() -> {
             SpotifyApi.ArtistOverview ov = null;
             boolean authErr = false;
-            try {
-                String uri = artistUri;
-                if (uri.isEmpty()) {
-                    // профиль открыт по имени (полки «Твои исполнители», поиск) — находим uri артиста
-                    SpotifyApi.Results r = SpotifyApi.search(title, token);
-                    for (SpotifyApi.Item it : r.artists) {
-                        if (it.uri != null && it.uri.startsWith("spotify:artist:")) { uri = it.uri; break; }
+            if (!useDeezerOnly) {
+                try {
+                    String uri = artistUri;
+                    if (uri.isEmpty()) {
+                        // профиль открыт по имени (полки «Твои исполнители», поиск) — находим uri артиста
+                        SpotifyApi.Results r = SpotifyApi.search(title, token);
+                        String want = normText(title);
+                        for (SpotifyApi.Item it : r.artists) {
+                            if (it.uri != null && it.uri.startsWith("spotify:artist:")) {
+                                if (!want.isEmpty() && normText(it.title).equals(want)) { uri = it.uri; break; }
+                                if (uri.isEmpty()) uri = it.uri;
+                            }
+                        }
                     }
+                    if (!uri.isEmpty()) ov = SpotifyApi.artistOverview(uri, token);
+                } catch (SpotifyApi.AuthException ae) {
+                    authErr = true;
+                } catch (Throwable e) {
+                    Log.w("SpicyPlayer", "artistOverview: " + e);
                 }
-                if (!uri.isEmpty()) ov = SpotifyApi.artistOverview(uri, token);
-            } catch (SpotifyApi.AuthException ae) {
-                authErr = true;
-            } catch (Throwable e) {
-                Log.w("SpicyPlayer", "artistOverview: " + e);
+            }
+            if (ov == null) {
+                try {
+                    ov = Recs.artistOverviewDeezer(artistUri.startsWith("deezer:artist:") ? artistUri : title);
+                } catch (Throwable e) {
+                    Log.w("SpicyPlayer", "artistOverview deezer: " + e);
+                }
             }
             final SpotifyApi.ArtistOverview res = ov;
             final boolean ae = authErr;
@@ -442,7 +488,9 @@ final class CollectionPage {
                 if (ae) a.onTokenExpired();
                 if (res != null) {
                     overview = res;
-                    ArtistPreloader.putCache(a, title, res);
+                    if (!res.topTracks.isEmpty() || !res.albums.isEmpty()) {
+                        ArtistPreloader.putCache(a, title, res);
+                    }
                     if (res.avatar != null && !res.avatar.isEmpty()) {
                         artUrl = res.avatar;
                         ArtLoader.load(a, cover, artUrl);
@@ -451,7 +499,6 @@ final class CollectionPage {
                     if (!res.topTracks.isEmpty()) tracks = new ArrayList<>(res.topTracks);
                     refresh();
                 } else {
-                    // не вышло — остаёмся на известных треках или старом поиске по имени
                     refresh();
                 }
             });
@@ -481,25 +528,44 @@ final class CollectionPage {
         }, 1500);
     }
 
-    /** Все треки альбома из Spotify по albumUri (queryAlbumTracks). */
+    /** Все треки альбома (Spotify queryAlbumTracks с поиском по имени при пустом albumUri + Deezer-фолбэк). */
     private void startAlbumFetch() {
         if (albumStarted || albumFetched) return;
-        if (albumUri.isEmpty()) return;
-        final String token = a.authToken;
-        if (token == null || token.isEmpty()) {
-            scheduleAlbumRetry();
+        if (!a.isOnline()) {
+            albumFetched = true;
             return;
         }
+        final String token = a.authToken;
         albumStarted = true;
         new Thread(() -> {
             List<Track> list = null;
             boolean authErr = false;
             try {
-                list = SpotifyApi.albumTracks(albumUri, token, artUrl);
+                if (albumUri.startsWith("spotify:album:") && token != null && !token.isEmpty()) {
+                    list = SpotifyApi.albumTracks(albumUri, token, artUrl, title);
+                } else if (albumUri.startsWith("deezer:album:")) {
+                    long did = 0;
+                    try { did = Long.parseLong(albumUri.substring("deezer:album:".length()).trim()); } catch (Throwable ignored) {}
+                    if (did > 0) list = Recs.albumTracksDeezer(did, title, artUrl);
+                } else if (albumUri.isEmpty() && token != null && !token.isEmpty()) {
+                    String q = (title + " " + subtitle).trim();
+                    SpotifyApi.Results r = SpotifyApi.search(q, token);
+                    String foundUri = findBestAlbumUri(r.albums, title, subtitle);
+                    if (!foundUri.isEmpty()) {
+                        list = SpotifyApi.albumTracks(foundUri, token, artUrl, title);
+                    }
+                }
             } catch (SpotifyApi.AuthException ae) {
                 authErr = true;
             } catch (Throwable e) {
                 Log.w("SpicyPlayer", "albumTracks: " + e);
+            }
+            if (list == null || list.isEmpty()) {
+                try {
+                    list = Recs.searchAlbumTracksDeezer(title, subtitle, artUrl);
+                } catch (Throwable e) {
+                    Log.w("SpicyPlayer", "albumTracks deezer: " + e);
+                }
             }
             final List<Track> res = list;
             final boolean ae = authErr;
@@ -508,10 +574,53 @@ final class CollectionPage {
                 albumStarted = false;
                 albumFetched = true;
                 if (ae) a.onTokenExpired();
-                if (res != null && !res.isEmpty()) tracks = new ArrayList<>(res);
+                if (res != null && !res.isEmpty() && (tracks.isEmpty() || res.size() > tracks.size() || !albumUri.isEmpty())) {
+                    tracks = new ArrayList<>(res);
+                    if (artUrl.isEmpty() && res.get(0).art != null && !res.get(0).art.isEmpty()) {
+                        artUrl = res.get(0).art;
+                        ArtLoader.load(a, cover, artUrl);
+                        loadHeaderColor(artUrl);
+                    }
+                }
                 refresh();
             });
         }, "sp-album").start();
+    }
+
+    private static String findBestAlbumUri(List<SpotifyApi.Item> albums, String albumTitle, String artistName) {
+        if (albums == null || albums.isEmpty()) return "";
+        String wantAlb = normText(albumTitle);
+        String wantArt = normText(artistName);
+        String bestUri = "";
+        int bestScore = 0;
+        for (SpotifyApi.Item it : albums) {
+            if (it == null || it.uri == null || !it.uri.startsWith("spotify:album:")) continue;
+            String haveAlb = normText(it.title);
+            String haveArt = normText(it.subtitle == null ? "" : it.subtitle.replace("Альбом · ", ""));
+            int sc = 0;
+            if (!wantAlb.isEmpty() && haveAlb.equals(wantAlb)) sc += 10;
+            else if (!wantAlb.isEmpty() && (haveAlb.contains(wantAlb) || wantAlb.contains(haveAlb))) sc += 5;
+            if (!wantArt.isEmpty() && !haveArt.isEmpty()) {
+                if (haveArt.equals(wantArt) || haveArt.contains(wantArt) || wantArt.contains(haveArt)) sc += 6;
+            }
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestUri = it.uri;
+            }
+        }
+        return bestScore >= 5 ? bestUri : "";
+    }
+
+    private static String normText(String s) {
+        if (s == null) return "";
+        String low = s.toLowerCase(java.util.Locale.ROOT).trim();
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < low.length(); i++) {
+            char c = low.charAt(i);
+            if (c == 'ё') c = 'е';
+            if (Character.isLetterOrDigit(c)) b.append(c);
+        }
+        return b.toString();
     }
 
     private void reloadSilent() {
@@ -526,12 +635,15 @@ final class CollectionPage {
 
     private void addStatBinder() {
         Runnable r = () -> {
-            if (tracks.isEmpty()) {
+            if (tracks.isEmpty() || (KIND_ALBUM.equals(kind) && albumStarted && !albumFetched)) {
                 rightStat.setText("");
                 return;
             }
             int loc = localCount();
-            if (loc >= tracks.size()) {
+            if (KIND_LOCAL.equals(kind)) {
+                rightStat.setText("✓ Все на устройстве");
+                rightStat.setTextColor(UiKit.GREEN);
+            } else if (loc >= tracks.size()) {
                 rightStat.setText("✓ " + loc + " из " + tracks.size() + " на устройстве");
                 rightStat.setTextColor(UiKit.GREEN);
             } else {
@@ -574,34 +686,20 @@ final class CollectionPage {
     }
 
     private static String tracksWord(int n) {
-        return plural(n, "трек", "трека", "треков");
+        return UiKit.tracksWord(n);
     }
 
     private static String listenersWord(long n) {
-        return plural(n, "слушатель", "слушателя", "слушателей");
+        return UiKit.listenersWord(n);
     }
 
     private static String followersWord(long n) {
-        return plural(n, "подписчик", "подписчика", "подписчиков");
-    }
-
-    private static String plural(long n, String one, String few, String many) {
-        int m100 = (int) (n % 100), m10 = (int) (n % 10);
-        if (m100 >= 11 && m100 <= 14) return many;
-        if (m10 == 1) return one;
-        if (m10 >= 2 && m10 <= 4) return few;
-        return many;
+        return UiKit.followersWord(n);
     }
 
     /** 859471 → «859 471». */
     private static String fmtNum(long n) {
-        String s = String.valueOf(n);
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            if (i > 0 && (s.length() - i) % 3 == 0) sb.append(' ');
-            sb.append(s.charAt(i));
-        }
-        return sb.toString();
+        return UiKit.fmtNum(n);
     }
 
     private void showPageMenu() {

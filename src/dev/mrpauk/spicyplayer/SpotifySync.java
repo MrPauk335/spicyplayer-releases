@@ -293,6 +293,25 @@ public final class SpotifySync {
         }
     }
 
+    /** Сохранить реальное число треков плейлиста в кэш после открытия. */
+    public static void updatePlaylistCount(Context c, String uri, int count) {
+        if (c == null || uri == null || uri.isEmpty() || count <= 0) return;
+        try {
+            Snapshot s = readCache(c);
+            if (s == null || s.playlists == null) return;
+            boolean changed = false;
+            for (Entity e : s.playlists) {
+                if (e != null && uri.equals(e.uri) && e.count != count) {
+                    e.count = count;
+                    changed = true;
+                }
+            }
+            if (changed) writeCache(c, s);
+        } catch (Throwable t) {
+            Log.w(TAG, "updatePlaylistCount: " + t);
+        }
+    }
+
     // =================================================================== saved tracks (for full-length download)
 
     /**
@@ -788,6 +807,7 @@ public final class SpotifySync {
         JSONObject alb = d.optJSONObject("albumOfTrack");
         if (alb != null) {
             t.album = alb.optString("name", "");
+            t.albumUri = alb.optString("uri", "");
             t.art = bestArt(alb.optJSONObject("coverArt"));
         }
         JSONObject dur = d.optJSONObject("trackDuration");

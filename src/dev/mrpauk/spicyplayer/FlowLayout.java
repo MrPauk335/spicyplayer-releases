@@ -15,9 +15,10 @@ public class FlowLayout extends ViewGroup {
     }
 
     @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int pl = getPaddingLeft(), pr = getPaddingRight(), pt = getPaddingTop(), pb = getPaddingBottom();
         int widthSize = MeasureSpec.getSize(widthMeasureSpec);
         int widthMode = MeasureSpec.getMode(widthMeasureSpec);
-        int maxW = widthMode == MeasureSpec.UNSPECIFIED ? Integer.MAX_VALUE : widthSize;
+        int maxW = widthMode == MeasureSpec.UNSPECIFIED ? Integer.MAX_VALUE : Math.max(0, widthSize - pl - pr);
         int x = 0, y = 0, rowH = 0, maxRowW = 0;
         for (int i = 0; i < getChildCount(); i++) {
             View ch = getChildAt(i);
@@ -35,13 +36,14 @@ public class FlowLayout extends ViewGroup {
             rowH = Math.max(rowH, chh);
             maxRowW = Math.max(maxRowW, x - hGap);
         }
-        int totalH = y + rowH;
-        int w = widthMode == MeasureSpec.EXACTLY ? widthSize : Math.min(maxRowW, maxW);
+        int totalH = pt + y + rowH + pb;
+        int w = widthMode == MeasureSpec.EXACTLY ? widthSize : Math.min(maxRowW + pl + pr, widthSize);
         setMeasuredDimension(w, totalH);
     }
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        int maxW = getWidth();
+        int pl = getPaddingLeft(), pr = getPaddingRight(), pt = getPaddingTop();
+        int maxW = Math.max(0, getWidth() - pl - pr);
         int x = 0, y = 0, rowH = 0;
         for (int i = 0; i < getChildCount(); i++) {
             View ch = getChildAt(i);
@@ -53,7 +55,7 @@ public class FlowLayout extends ViewGroup {
                 x = 0;
                 rowH = 0;
             }
-            ch.layout(x, y, x + cw, y + chh);
+            ch.layout(pl + x, pt + y, pl + x + cw, pt + y + chh);
             x += cw + hGap;
             rowH = Math.max(rowH, chh);
         }

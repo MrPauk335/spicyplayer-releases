@@ -245,9 +245,10 @@ public final class Recs {
      */
     public static List<Shelf> build(List<String> seedArtists, Set<String> excludeIds, int perShelf) {
         List<Shelf> out = new ArrayList<>();
-        Set<String> usedIds = new LinkedHashSet<>();
-        if (excludeIds != null) usedIds.addAll(excludeIds);
-        Set<String> usedKeys = new LinkedHashSet<>();
+        Set<String> softExclude = new LinkedHashSet<>();
+        if (excludeIds != null) softExclude.addAll(excludeIds);
+        Set<String> sessionIds = new LinkedHashSet<>();
+        Set<String> sessionKeys = new LinkedHashSet<>();
         int limit = perShelf <= 0 ? 12 : perShelf;
         // общий потолок на сборку: на плохой сети отдаём то, что успели, а не висим минутами
         final long deadline = System.currentTimeMillis() + 30000;
@@ -273,7 +274,7 @@ public final class Recs {
         List<Long> pairIds = new ArrayList<>();
         List<String> pairNames = new ArrayList<>();
         List<String> pairFrom = new ArrayList<>();
-        dbg.append("seeds=").append(seedNames).append(" exclude=").append(usedIds.size()).append(" | ");
+        dbg.append("seeds=").append(seedNames).append(" exclude=").append(softExclude.size()).append(" | ");
         for (int i = 0; i < seedNames.size() && pairIds.size() < 6; i++) {
             String[] ps = pairsFor(seedNames.get(i));
             if (ps == null) { dbg.append("нет пар у «").append(seedNames.get(i)).append("»; "); continue; }
@@ -308,7 +309,7 @@ public final class Recs {
         if (forYou.isEmpty() && !late(deadline)) forYou.addAll(dzTracks("chart/0/tracks?limit=40"));
         addShelfDbg(out, "for-you", "Рекомендации для тебя",
                 seedIds.isEmpty() ? "популярное прямо сейчас" : "по твоему профилю вкусов",
-                forYou, usedIds, usedKeys, limit, dbg);
+                forYou, softExclude, sessionIds, sessionKeys, limit, false, dbg);
 
         // 2) «Похоже на X» — хиты похожих артистов + лучшие треки радио (до 3 сидов)
         for (int i = 0; i < Math.min(3, seedIds.size()); i++) {
@@ -323,7 +324,7 @@ public final class Recs {
             }
             if (pool.size() < limit) pool.addAll(dzArtistTracks(seedIds.get(i)));
             addShelfDbg(out, "like-" + seedIds.get(i), "Похоже на " + seedNames.get(i),
-                    "популярное в этом стиле", pool, usedIds, usedKeys, limit, dbg);
+                    "популярное в этом стиле", pool, softExclude, sessionIds, sessionKeys, limit, false, dbg);
         }
 
         // 2b) «В паре с X» — до двух полок по курируемому графу (берём хиты, а не случайный мусор)
@@ -335,7 +336,7 @@ public final class Recs {
             if (pairShelves >= 2 || late(deadline)) break;
             List<Track> hits = dzArtistHits(pairIds.get(i), 15);
             if (addShelfDbg(out, "pair-" + pairIds.get(i), "В паре с " + pairNames.get(i),
-                    "связка: " + pairFrom.get(i), hits, usedIds, usedKeys, limit, dbg)) {
+                    "связка: " + pairFrom.get(i), hits, softExclude, sessionIds, sessionKeys, limit, false, dbg)) {
                 pairShelves++;
             }
         }
@@ -357,12 +358,12 @@ public final class Recs {
                 taken++;
             }
         }
-        addShelfDbg(out, "fresh", "Открытия по вкусу", "хиты похожих исполнителей", fresh, usedIds, usedKeys, limit, dbg);
+        addShelfDbg(out, "fresh", "Открытия по вкусу", "хиты похожих исполнителей", fresh, softExclude, sessionIds, sessionKeys, limit, false, dbg);
 
         // 4) «Популярное сейчас» — только если не набрали достаточно персональных полок
         if (out.size() < 4 && !late(deadline)) {
             addShelfDbg(out, "chart", "Популярное сейчас", "топ чартов",
-                    dzTracks("chart/0/tracks?limit=40"), usedIds, usedKeys, limit, dbg);
+                    dzTracks("chart/0/tracks?limit=40"), softExclude, sessionIds, sessionKeys, limit, out.isEmpty(), dbg);
         }
 
         dbg.append("| полок=").append(out.size()).append(" late=").append(late(deadline));
@@ -374,9 +375,9 @@ public final class Recs {
     public static volatile String debug = "";
 
     private static boolean addShelfDbg(List<Shelf> out, String id, String title, String subtitle,
-                                       List<Track> pool, Set<String> usedIds, Set<String> usedKeys,
-                                       int limit, StringBuilder dbg) {
-        boolean ok = addShelf(out, id, title, subtitle, pool, usedIds, usedKeys, limit);
+                                       List<Track> pool, Set<String> softExclude, Set<String> sessionIds,
+                                       Set<String> sessionKeys, int limit, boolean allowSmall, StringBuilder dbg) {
+        boolean ok = addShelf(out, id, title, subtitle, pool, softExclude, sessionIds, sessionKeys, limit, allowSmall);
         dbg.append("[").append(id).append(" пул=").append(pool == null ? 0 : pool.size())
                 .append(ok ? " ок" : " пусто").append("] ");
         return ok;
@@ -406,33 +407,46 @@ public final class Recs {
     // ------------------------------------------------------------------ helpers
 
     private static boolean addShelf(List<Shelf> out, String id, String title, String subtitle,
-                                    List<Track> pool, Set<String> usedIds, Set<String> usedKeys, int limit) {
+                                    List<Track> pool, Set<String> softExclude, Set<String> sessionIds,
+                                    Set<String> sessionKeys, int limit, boolean allowSmall) {
         if (pool == null || pool.isEmpty()) return false;
-        List<Track> pick = new ArrayList<>();
+        List<Track> freshPick = new ArrayList<>();
+        List<Track> fallbackPick = new ArrayList<>();
         Set<String> localIds = new LinkedHashSet<>();
         Set<String> localKeys = new LinkedHashSet<>();
         for (Track t : pool) {
             if (t == null || t.id == null || t.id.isEmpty() || t.title == null || t.title.isEmpty()) continue;
             String k = keyOf(t);
-            if (usedIds.contains(t.id) || usedKeys.contains(k)) continue;
+            if (sessionIds.contains(t.id) || sessionKeys.contains(k)) continue;
             if (localIds.contains(t.id) || localKeys.contains(k)) continue;
             localIds.add(t.id);
             localKeys.add(k);
+            if (softExclude.contains(t.id)) fallbackPick.add(t);
+            else freshPick.add(t);
+        }
+        Collections.shuffle(freshPick, ThreadLocalRandom.current());
+        List<Track> pick = new ArrayList<>();
+        for (Track t : freshPick) {
+            if (pick.size() >= limit) break;
             pick.add(t);
         }
-        if (pick.isEmpty()) return false;
-        Collections.shuffle(pick, ThreadLocalRandom.current());
-        if (pick.size() > limit) pick = new ArrayList<>(pick.subList(0, limit));
+        if (pick.size() < 4 && !fallbackPick.isEmpty()) {
+            Collections.shuffle(fallbackPick, ThreadLocalRandom.current());
+            int target = Math.min(limit, 8);
+            for (Track t : fallbackPick) {
+                if (pick.size() >= target) break;
+                pick.add(t);
+            }
+        }
+        if (pick.isEmpty() || (pick.size() < 3 && !allowSmall)) return false;
         Shelf s = new Shelf();
         s.id = id;
         s.title = title;
         s.subtitle = subtitle;
         s.tracks.addAll(pick);
-        // помечаем использованными только то, что реально попало в полку: иначе пул радио (100+ треков)
-        // «съедался» целиком и следующие полки («Похоже на X», «В паре с X») не находили уникальных треков
         for (Track t : pick) {
-            usedIds.add(t.id);
-            usedKeys.add(keyOf(t));
+            sessionIds.add(t.id);
+            sessionKeys.add(keyOf(t));
         }
         out.add(s);
         return true;
@@ -473,6 +487,181 @@ public final class Recs {
         return list.isEmpty() ? null : list.get(0);
     }
 
+    /** Полный поиск в Deezer (треки + исполнители + альбомы) без токена Spotify. */
+    public static SpotifyApi.Results searchFullDeezer(String query) {
+        SpotifyApi.Results r = new SpotifyApi.Results();
+        if (query == null || query.trim().isEmpty()) return r;
+        String q = query.trim();
+        r.tracks.addAll(searchDeezer(q, 20));
+        JSONObject arObj = getJson(DZ + "search/artist?limit=6&q=" + enc(q));
+        if (arObj != null) {
+            JSONArray a = arObj.optJSONArray("data");
+            if (a != null) {
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject it = a.optJSONObject(i);
+                    if (it == null) continue;
+                    long id = it.optLong("id", 0);
+                    String name = it.optString("name", "");
+                    if (id <= 0 || name.isEmpty()) continue;
+                    SpotifyApi.Item item = new SpotifyApi.Item();
+                    item.uri = "deezer:artist:" + id;
+                    item.title = name;
+                    item.subtitle = "Исполнитель";
+                    item.art = it.optString("picture_medium", "");
+                    r.artists.add(item);
+                }
+            }
+        }
+        JSONObject alObj = getJson(DZ + "search/album?limit=8&q=" + enc(q));
+        if (alObj != null) {
+            JSONArray a = alObj.optJSONArray("data");
+            if (a != null) {
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject it = a.optJSONObject(i);
+                    if (it == null) continue;
+                    long id = it.optLong("id", 0);
+                    String title = it.optString("title", "");
+                    if (id <= 0 || title.isEmpty()) continue;
+                    JSONObject ar = it.optJSONObject("artist");
+                    String arName = ar == null ? "" : ar.optString("name", "");
+                    SpotifyApi.Item item = new SpotifyApi.Item();
+                    item.uri = "deezer:album:" + id;
+                    item.title = title;
+                    item.subtitle = arName.isEmpty() ? "Альбом" : "Альбом · " + arName;
+                    item.art = it.optString("cover_medium", "");
+                    r.albums.add(item);
+                }
+            }
+        }
+        return r;
+    }
+
+    /** Все треки альбома из Deezer по его ID. */
+    public static List<Track> albumTracksDeezer(long albumId, String fallbackAlbum, String fallbackArt) {
+        List<Track> out = new ArrayList<>();
+        if (albumId <= 0) return out;
+        JSONObject o = getJson(DZ + "album/" + albumId);
+        if (o == null) return out;
+        String albTitle = o.optString("title", "");
+        if (albTitle.isEmpty() && fallbackAlbum != null) albTitle = fallbackAlbum;
+        String albArt = o.optString("cover_big", "");
+        if (albArt.isEmpty()) albArt = o.optString("cover_medium", "");
+        if (albArt.isEmpty() && fallbackArt != null) albArt = fallbackArt;
+        JSONObject albArtist = o.optJSONObject("artist");
+        String albArtistName = albArtist == null ? "" : albArtist.optString("name", "");
+        JSONObject trObj = o.optJSONObject("tracks");
+        JSONArray data = trObj == null ? null : trObj.optJSONArray("data");
+        if (data == null || data.length() == 0) {
+            JSONObject trPage = getJson(DZ + "album/" + albumId + "/tracks?limit=100");
+            if (trPage != null) data = trPage.optJSONArray("data");
+        }
+        if (data == null) return out;
+        for (int i = 0; i < data.length(); i++) {
+            JSONObject it = data.optJSONObject(i);
+            if (it == null) continue;
+            Track t = fromDeezer(it);
+            if (t == null) continue;
+            if (t.album.isEmpty()) t.album = albTitle;
+            if (t.art.isEmpty()) t.art = albArt;
+            if (t.artists.isEmpty()) t.artists = albArtistName;
+            t.albumUri = "deezer:album:" + albumId;
+            out.add(t);
+        }
+        return out;
+    }
+
+    /** Поиск альбома в Deezer по названию и исполнителю → загрузка всех его треков. */
+    public static List<Track> searchAlbumTracksDeezer(String albumName, String artistName, String fallbackArt) {
+        String alb = albumName == null ? "" : albumName.trim();
+        String art = artistName == null ? "" : artistName.trim();
+        if (alb.isEmpty()) return new ArrayList<>();
+        String q = (art + " " + alb).trim();
+        JSONObject o = getJson(DZ + "search/album?limit=10&q=" + enc(q));
+        JSONArray data = o == null ? null : o.optJSONArray("data");
+        if ((data == null || data.length() == 0) && !art.isEmpty()) {
+            o = getJson(DZ + "search/album?limit=10&q=" + enc(alb));
+            data = o == null ? null : o.optJSONArray("data");
+        }
+        if (data == null || data.length() == 0) return new ArrayList<>();
+        String wantAlb = norm(alb);
+        String wantArt = norm(art);
+        long bestId = -1;
+        int bestScore = 0;
+        for (int i = 0; i < data.length(); i++) {
+            JSONObject it = data.optJSONObject(i);
+            if (it == null) continue;
+            long id = it.optLong("id", -1);
+            if (id <= 0) continue;
+            String haveAlb = norm(it.optString("title", ""));
+            JSONObject ar = it.optJSONObject("artist");
+            String haveArt = norm(ar == null ? "" : ar.optString("name", ""));
+            int sc = 0;
+            if (!wantAlb.isEmpty() && haveAlb.equals(wantAlb)) sc += 10;
+            else if (!wantAlb.isEmpty() && (haveAlb.contains(wantAlb) || wantAlb.contains(haveAlb))) sc += 5;
+            if (!wantArt.isEmpty() && !haveArt.isEmpty()) {
+                if (haveArt.equals(wantArt) || haveArt.contains(wantArt) || wantArt.contains(haveArt)) sc += 6;
+            }
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestId = id;
+            }
+        }
+        if (bestId > 0 && bestScore >= 5) {
+            return albumTracksDeezer(bestId, alb, fallbackArt);
+        }
+        return new ArrayList<>();
+    }
+
+    /** Профиль исполнителя из Deezer (фолбэк без токена Spotify). */
+    public static SpotifyApi.ArtistOverview artistOverviewDeezer(String artistNameOrUri) {
+        if (artistNameOrUri == null || artistNameOrUri.trim().isEmpty()) return null;
+        String s = artistNameOrUri.trim();
+        long id = -1;
+        if (s.startsWith("deezer:artist:")) {
+            try { id = Long.parseLong(s.substring("deezer:artist:".length()).trim()); } catch (Throwable ignored) {}
+        } else {
+            id = dzArtistId(s);
+        }
+        if (id <= 0) return null;
+        JSONObject info = getJson(DZ + "artist/" + id);
+        if (info == null) return null;
+        SpotifyApi.ArtistOverview ov = new SpotifyApi.ArtistOverview();
+        ov.id = "dz" + id;
+        ov.name = info.optString("name", s);
+        ov.avatar = info.optString("picture_big", "");
+        if (ov.avatar.isEmpty()) ov.avatar = info.optString("picture_medium", "");
+        ov.followers = info.optLong("nb_fan", 0);
+        ov.topTracks.addAll(dzTracks("artist/" + id + "/top?limit=15"));
+        JSONObject albs = getJson(DZ + "artist/" + id + "/albums?limit=25");
+        JSONArray data = albs == null ? null : albs.optJSONArray("data");
+        if (data != null) {
+            for (int i = 0; i < data.length(); i++) {
+                JSONObject it = data.optJSONObject(i);
+                if (it == null) continue;
+                long aid = it.optLong("id", 0);
+                String name = it.optString("title", "");
+                if (aid <= 0 || name.isEmpty()) continue;
+                SpotifyApi.Release rel = new SpotifyApi.Release();
+                rel.id = String.valueOf(aid);
+                rel.uri = "deezer:album:" + aid;
+                rel.name = name;
+                rel.art = it.optString("cover_big", "");
+                if (rel.art.isEmpty()) rel.art = it.optString("cover_medium", "");
+                rel.trackCount = it.optInt("nb_tracks", 0);
+                String rd = it.optString("release_date", "");
+                if (rd.length() >= 4) {
+                    try { rel.year = Integer.parseInt(rd.substring(0, 4)); } catch (Throwable ignored) {}
+                }
+                String rt = it.optString("record_type", "album");
+                rel.type = rt.toUpperCase(java.util.Locale.ROOT);
+                if ("single".equalsIgnoreCase(rt) || "ep".equalsIgnoreCase(rt)) ov.singles.add(rel);
+                else if ("compile".equalsIgnoreCase(rt)) ov.compilations.add(rel);
+                else ov.albums.add(rel);
+            }
+        }
+        return ov;
+    }
+
     /** Хиты исполнителя (сначала top по популярности, при нехватке — radio). */
     private static List<Track> dzArtistHits(long artistId, int limit) {
         List<Track> top = dzTracks("artist/" + artistId + "/top?limit=" + Math.max(10, limit));
@@ -494,6 +683,8 @@ public final class Recs {
         t.title = title;
         JSONObject ar = o.optJSONObject("artist");
         String artist = ar == null ? "" : ar.optString("name", "");
+        long arId = ar == null ? 0 : ar.optLong("id", 0);
+        if (arId > 0) t.artistUri = "deezer:artist:" + arId;
         JSONArray c = o.optJSONArray("contributors");
         if (c != null && c.length() > 1) {
             StringBuilder sb = new StringBuilder();
@@ -510,6 +701,8 @@ public final class Recs {
         t.artists = artist;
         JSONObject al = o.optJSONObject("album");
         if (al != null) {
+            long alId = al.optLong("id", 0);
+            if (alId > 0) t.albumUri = "deezer:album:" + alId;
             t.album = al.optString("title", "");
             t.art = al.optString("cover_medium", "");
             if (t.art.isEmpty()) t.art = al.optString("cover_big", "");

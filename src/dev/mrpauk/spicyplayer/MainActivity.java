@@ -52,15 +52,17 @@ public class MainActivity extends Activity {
 
     private static final String TAG = "SpicyPlayer";
     private static final int REQ_AVATAR = 707;
+    private static final int REQ_BACKUP_RESTORE = 708;
     private static final String START_URL = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 
-    private FrameLayout root, contentView, contentHost, pageHost;
+    private FrameLayout root, contentView, contentHost, pageHost, friendHost;
+    private FriendProfilePage openFriendPage;
     private LinearLayout mainColumn, navBar, miniBar, loginOverlay;
     private HomeScreen home;
     private SearchScreen search;
     private LibraryScreen library;
     private SpotifySyncScreen sync;
-    private FriendsScreen friends;
+    FriendsScreen friends;
     private SettingsScreen settings;
     private CollectionPage openPage;
     /** Стек открытых страниц: исполнитель → альбом → «назад» возвращает на профиль. */
@@ -77,6 +79,7 @@ public class MainActivity extends Activity {
     private long lastAuthReloadMs = 0;
 
     private int tab = 0;
+    private int initialSettingsTab = 0;
     private ImageView navHome, navSearch, navLib, navSync, navFriends;
     private TextView navHomeL, navSearchL, navLibL, navSyncL, navFriendsL;
 
@@ -204,6 +207,7 @@ public class MainActivity extends Activity {
 
         root = new FrameLayout(this);
         root.setBackgroundColor(UiKit.BG);
+        initialSettingsTab = savedInstanceState != null ? savedInstanceState.getInt("settings_tab", 0) : 0;
 
         authWeb = buildAuthWeb();
         loginOverlay = buildLoginOverlay(authWeb);
@@ -249,10 +253,15 @@ public class MainActivity extends Activity {
         handleDeepLink(getIntent());
         // Тихая автопроверка обновлений в облаке (GitHub Releases, не чаще 1 раза в 6 часов)
         ui.postDelayed(() -> Updater.check(this, false), 5000);
+        // Спрашиваем пользователя (1 раз на новый набор), нужно ли скачать треки из плейлистов и рекомендаций
+        ui.postDelayed(this::checkDownloadPromptOnStart, 2800);
     }
 
     private void handleDeepLink(Intent intent) {
-        if (intent == null || intent.getData() == null) return;
+        if (intent == null) return;
+        int openTab = intent.getIntExtra("open_tab", -1);
+        if (openTab >= 0 && openTab <= 4) showTab(openTab);
+        if (intent.getData() == null) return;
         android.net.Uri u = intent.getData();
         if ("spicyplayer".equals(u.getScheme()) && "join".equals(u.getHost())) {
             String code = u.getLastPathSegment();
@@ -299,7 +308,17 @@ public class MainActivity extends Activity {
             topInset = top;
             bottomInset = bottom;
             mainColumn.setPadding(0, top, 0, 0);
-            navBar.setPadding(0, 0, 0, bottom);
+            if ("pill".equals(ThemeEngine.current().navStyle)) {
+                navBar.setPadding(dp(8), dp(8), dp(8), dp(8));
+                ViewGroup.LayoutParams rawLp = navBar.getLayoutParams();
+                if (rawLp instanceof LinearLayout.LayoutParams) {
+                    LinearLayout.LayoutParams nlp = (LinearLayout.LayoutParams) rawLp;
+                    nlp.setMargins(dp(12), dp(4), dp(12), dp(8) + bottom);
+                    navBar.setLayoutParams(nlp);
+                }
+            } else {
+                navBar.setPadding(0, dp(6), 0, dp(6) + bottom);
+            }
             contentHost.setPadding(0, 0, 0, ime);
             if (loginOverlay != null) loginOverlay.setPadding(0, top, 0, bottom);
             if (player != null) player.setInsets(top, bottom);
@@ -314,6 +333,7 @@ public class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putInt("tab", tab);
+        if (settings != null) outState.putInt("settings_tab", settings.getCurTab());
     }
 
     @Override protected void onResume() {
@@ -354,6 +374,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(tick);
         ui.removeCallbacks(lyricsTick);
         if (lyrics != null) lyrics.pauseAnim();
+        if (player != null) player.pauseAnim();
         PlayerService s = PlayerService.instance;
         if (s != null) s.removeListener(pListener);
     }
@@ -364,6 +385,7 @@ public class MainActivity extends Activity {
         if (player != null && player.isVisible()) { hidePlayer(); return; }
         if (sync != null && sync.view.getVisibility() == View.VISIBLE) { sync.view.setVisibility(View.GONE); return; }
         if (openPage != null) { closePage(); return; }
+        if (openFriendPage != null) { closeFriendProfile(); return; }
         super.onBackPressed();
     }
 
@@ -472,12 +494,73 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (saved) {
                         toast("Аватарка обновлена");
+                        if (social != null) social.publishProfile();
                         if (friends != null) friends.refresh();
                     } else {
                         toast("Не удалось загрузить фото");
                     }
                 });
             }, "sp-avatar").start();
+        } else if (requestCode == REQ_BACKUP_RESTORE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final android.net.Uri uri = data.getData();
+            toast("Восстанавливаю профиль…");
+            new Thread(() -> {
+                try {
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new java.io.IOException("не удалось открыть файл");
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                    }
+                    final String json = new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                    final BackupManager.RestoreResult res = BackupManager.restoreFromJson(this, json);
+                    runOnUiThread(() -> {
+                        toast("Восстановлено: " + res.friends + " " + UiKit.plural(res.friends, "друг", "друга", "друзей")
+                                + ", " + res.playlists + " " + UiKit.plural(res.playlists, "плейлист", "плейлиста", "плейлистов")
+                                + ", " + res.liked + " " + UiKit.plural(res.liked, "лайк", "лайка", "лайков"));
+                        recreate();
+                    });
+                } catch (Throwable e) {
+                    Log.w(TAG, "backup restore: " + e);
+                    runOnUiThread(() -> toast("Ошибка восстановления: " + e.getMessage()));
+                }
+            }, "sp-restore").start();
+        }
+    }
+
+    void exportBackup() {
+        new Thread(() -> {
+            try {
+                BackupManager.writeBackup(this);
+                final android.net.Uri uri = ApkProvider.backupUri();
+                runOnUiThread(() -> {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("application/json");
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.putExtra(Intent.EXTRA_SUBJECT, "SpicyPlayer бэкап профиля");
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    try {
+                        startActivity(Intent.createChooser(send, "Сохранить бэкап профиля"));
+                    } catch (Throwable e) {
+                        toast("Бэкап сохранён: " + BackupManager.backupFile(this).getAbsolutePath());
+                    }
+                });
+            } catch (Throwable e) {
+                Log.w(TAG, "backup export: " + e);
+                runOnUiThread(() -> toast("Ошибка бэкапа: " + e.getMessage()));
+            }
+        }, "sp-backup").start();
+    }
+
+    void pickBackupFile() {
+        try {
+            Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+            i.setType("*/*");
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(Intent.createChooser(i, "Выбрать файл бэкапа (.json)"), REQ_BACKUP_RESTORE);
+        } catch (Throwable e) {
+            toast("Не удалось открыть выбор файла");
         }
     }
 
@@ -828,6 +911,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         if ("docked".equals(ThemeEngine.current().miniPlayerStyle)) {
             mlp.setMargins(0, 0, 0, 0);
+        } else if ("pill".equals(ThemeEngine.current().navStyle)) {
+            mlp.setMargins(dp(12), 0, dp(12), dp(4));
         } else {
             mlp.setMargins(dp(8), 0, dp(8), dp(4));
         }
@@ -837,7 +922,7 @@ public class MainActivity extends Activity {
         navBar = buildNavBar();
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         if ("pill".equals(ThemeEngine.current().navStyle)) {
-            nlp.setMargins(dp(12), dp(4), dp(12), dp(6));
+            nlp.setMargins(dp(12), dp(4), dp(12), dp(8) + bottomInset);
         }
         mainColumn.addView(navBar, nlp);
         content.addView(mainColumn, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -847,7 +932,7 @@ public class MainActivity extends Activity {
         library = new LibraryScreen(this);
         sync = new SpotifySyncScreen(this);
         friends = new FriendsScreen(this);
-        settings = new SettingsScreen(this);
+        settings = new SettingsScreen(this, initialSettingsTab);
         contentHost.addView(home.view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentHost.addView(search.view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentHost.addView(library.view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -855,6 +940,11 @@ public class MainActivity extends Activity {
         contentHost.addView(settings.view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         sync.view.setVisibility(View.GONE);
         contentHost.addView(sync.view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        friendHost = new FrameLayout(this);
+        friendHost.setVisibility(View.GONE);
+        friendHost.setClickable(true);
+        contentHost.addView(friendHost, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         pageHost = new FrameLayout(this);
         pageHost.setVisibility(View.GONE);
@@ -877,8 +967,9 @@ public class MainActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         if ("pill".equals(ThemeEngine.current().navStyle)) {
-            bar.setBackground(UiKit.gd(this, UiKit.ELEV, 24f));
-            bar.setPadding(dp(6), dp(6), dp(6), dp(6));
+            bar.setBackground(UiKit.gd(this, UiKit.ELEV, 28f));
+            bar.setElevation(dp(10));
+            bar.setPadding(dp(8), dp(8), dp(8), dp(8));
         } else {
             bar.setBackgroundColor(UiKit.BG);
             bar.setPadding(0, dp(6), 0, dp(6));
@@ -911,9 +1002,9 @@ public class MainActivity extends Activity {
     private LinearLayout navItem(int res, String label) {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setGravity(Gravity.CENTER);
         boolean iconsOnly = "icons_only".equals(ThemeEngine.current().navStyle);
-        item.setPadding(0, dp(iconsOnly ? 8 : 3), 0, dp(iconsOnly ? 8 : 3));
+        item.setPadding(0, dp(iconsOnly ? 6 : 2), 0, dp(iconsOnly ? 6 : 2));
         ImageView ic = new ImageView(this);
         ic.setImageResource(res);
         ic.setColorFilter(UiKit.SUB);
@@ -930,6 +1021,7 @@ public class MainActivity extends Activity {
 
     void showTab(int i) {
         if (openPage != null) closePageSilent();
+        if (openFriendPage != null) closeFriendProfile();
         tab = i;
         home.view.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
         search.view.setVisibility(i == 1 ? View.VISIBLE : View.GONE);
@@ -1008,7 +1100,7 @@ public class MainActivity extends Activity {
         miniArt = new ImageView(this);
         miniArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
         miniArt.setBackgroundColor(UiKit.ART_PLACEHOLDER);
-        UiKit.round(this, miniArt, 4f);
+        UiKit.round(this, miniArt, Math.min(ThemeEngine.current().coverRadiusDp, 6f));
         if (compact) miniArt.setVisibility(View.GONE);
         row.addView(miniArt, new LinearLayout.LayoutParams(dp(46), dp(46)));
 
@@ -1039,7 +1131,8 @@ public class MainActivity extends Activity {
 
         miniProgress = new ThinProgressView(this);
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
-        plp.setMargins(dp(8), 0, dp(8), dp(6));
+        if (docked) plp.setMargins(0, 0, 0, 0);
+        else plp.setMargins(dp(8), 0, dp(8), dp(6));
         bar.addView(miniProgress, plp);
         return bar;
     }
@@ -1279,7 +1372,14 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- playback commands
 
     void togglePlayback() {
-        if (social != null && social.isGuest()) { social.sendCtl("toggle", 0); return; }
+        if (social != null && social.isGuest()) {
+            Social.RoomState st = social.roomState();
+            PlayerService s = PlayerService.instance;
+            boolean curPlaying = s != null && s.track != null ? s.playing : (st != null && st.playing);
+            long pos = s != null ? s.positionMs() : (st != null ? st.posMs : 0);
+            social.sendCtl(curPlaying ? "pause" : "play", pos);
+            return;
+        }
         if (isRemoteActive()) { if (remote != null) remote.toggle(); } else sendAction(PlayerService.ACTION_TOGGLE);
     }
 
@@ -1330,15 +1430,25 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- комната «слушаем вместе» (Social)
 
     /** Гость комнаты: включить трек хоста с позиции и загрузить переданную очередь. */
-    void roomPlay(Track t, List<Track> hostQueue, long posMs, boolean play) {
+    void roomPlay(Track t, List<Track> hostQueue, int hostIdx, long posMs, boolean play) {
         if (t == null) return;
         List<Track> q = (hostQueue != null && !hostQueue.isEmpty()) ? new ArrayList<>(hostQueue) : new ArrayList<>();
         if (q.isEmpty()) q.add(t);
-        int idx = 0;
-        for (int i = 0; i < q.size(); i++) {
-            if (q.get(i) != null && t.id != null && t.id.equals(q.get(i).id)) { idx = i; break; }
+        int idx = hostIdx;
+        if (idx < 0 || idx >= q.size() || q.get(idx) == null || t.id == null || !t.id.equals(q.get(idx).id)) {
+            idx = 0;
+            for (int i = 0; i < q.size(); i++) {
+                if (q.get(i) != null && t.id != null && t.id.equals(q.get(i).id)) { idx = i; break; }
+            }
         }
         Store.addRecent(this, t);
+        PlayerService s = PlayerService.instance;
+        if (s != null) {
+            s.playDirect(t, q, idx, Math.max(0, posMs), !play);
+            s.addListener(pListener);
+            refreshPlayerUi();
+            return;
+        }
         Intent i = new Intent(this, PlayerService.class).setAction(PlayerService.ACTION_PLAY)
                 .putExtra("track", t.toJson().toString())
                 .putExtra("queue", Track.listToJson(q).toString())
@@ -1347,16 +1457,43 @@ public class MainActivity extends Activity {
                 .putExtra("paused", !play);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
         ui.postDelayed(() -> {
-            PlayerService s = PlayerService.instance;
-            if (s != null) s.addListener(pListener);
+            PlayerService ps = PlayerService.instance;
+            if (ps != null) ps.addListener(pListener);
             refreshPlayerUi();
-        }, 300);
+        }, 150);
     }
 
-    void roomToggle() { sendAction(PlayerService.ACTION_TOGGLE); }
-    void roomNext() { sendAction(PlayerService.ACTION_NEXT); }
-    void roomPrev() { sendAction(PlayerService.ACTION_PREV); }
-    void roomSeek(long pos) { sendSeek(pos); }
+    void roomSetPlaying(boolean want) {
+        PlayerService s = PlayerService.instance;
+        if (s != null) { s.setPlaying(want); return; }
+        Intent i = new Intent(this, PlayerService.class).setAction(PlayerService.ACTION_SET_PLAYING)
+                .putExtra("playing", want);
+        try { startService(i); } catch (Throwable e) { Log.w(TAG, "roomSetPlaying: " + e); }
+    }
+
+    void roomToggle() {
+        PlayerService s = PlayerService.instance;
+        if (s != null) { s.toggle(); return; }
+        sendAction(PlayerService.ACTION_TOGGLE);
+    }
+
+    void roomNext() {
+        PlayerService s = PlayerService.instance;
+        if (s != null) { s.next(false); return; }
+        sendAction(PlayerService.ACTION_NEXT);
+    }
+
+    void roomPrev() {
+        PlayerService s = PlayerService.instance;
+        if (s != null) { s.prev(); return; }
+        sendAction(PlayerService.ACTION_PREV);
+    }
+
+    void roomSeek(long pos) {
+        PlayerService s = PlayerService.instance;
+        if (s != null) { s.seek(pos); return; }
+        sendSeek(pos);
+    }
 
     void toggleShuffle() {
         if (!isRemoteActive()) sendAction(PlayerService.ACTION_SHUFFLE);
@@ -1368,13 +1505,15 @@ public class MainActivity extends Activity {
 
     void playShuffled(List<Track> list) {
         if (list == null || list.isEmpty()) return;
-        PlayerService s = PlayerService.instance;
-        if (s == null || !s.shuffle) sendAction(PlayerService.ACTION_SHUFFLE);
         int idx = ThreadLocalRandom.current().nextInt(list.size());
-        playFromList(list, idx);
+        playFromList(list, idx, Boolean.TRUE);
     }
 
     void playFromList(List<Track> list, int idx) {
+        playFromList(list, idx, null);
+    }
+
+    void playFromList(List<Track> list, int idx, Boolean forceShuffle) {
         if (list == null || idx < 0 || idx >= list.size()) return;
         Track t = list.get(idx);
         Store.addRecent(this, t);
@@ -1382,6 +1521,7 @@ public class MainActivity extends Activity {
                 .putExtra("track", t.toJson().toString())
                 .putExtra("queue", Track.listToJson(list).toString())
                 .putExtra("index", idx);
+        if (forceShuffle != null) i.putExtra("shuffle", forceShuffle.booleanValue());
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
         ui.postDelayed(() -> {
             PlayerService s = PlayerService.instance;
@@ -1498,9 +1638,7 @@ public class MainActivity extends Activity {
     /** Открыть пользовательский плейлист или Blend-микс (с экспортом, скачкой и удалением). */
     void openUserPlaylist(final UserPlaylists.Playlist p) {
         if (p == null) return;
-        String sub = p.description != null && !p.description.isEmpty()
-                ? p.description
-                : (p.tracks.size() + " треков");
+        String sub = p.description == null ? "" : p.description.trim();
         CollectionPage cp = new CollectionPage(this, CollectionPage.KIND_PLAYLIST, p.name, sub, p.coverArt(), p.tracks, null, null);
         cp.userPlaylistId = p.id;
         cp.refresh();
@@ -1592,7 +1730,7 @@ public class MainActivity extends Activity {
                             if (social != null) social.publishProfile();
                             refreshHome();
                             if (library != null) library.refresh();
-                            toast("Импортировано: " + pl.name + " (" + pl.tracks.size() + " треков)");
+                            toast("Импортировано: " + pl.name + " (" + pl.tracks.size() + " " + UiKit.tracksWord(pl.tracks.size()) + ")");
                             openUserPlaylist(pl);
                         });
                     }, "sp-import-pl").start();
@@ -1627,6 +1765,86 @@ public class MainActivity extends Activity {
                         toast("Скопировано в буфер обмена");
                     }
                 })
+                .show();
+    }
+
+    /** Диалог подтверждения: спрашивает пользователя перед скачиванием треков для оффлайна. */
+    private boolean downloadPromptShowing = false;
+
+    void checkDownloadPromptOnStart() {
+        if (isFinishing() || isDestroyed() || downloadPromptShowing) return;
+        DeviceSync ds = DeviceSync.get(this);
+        if (!ds.isAskBeforeDownload()) return;
+        List<Track> pending = ds.pendingPreferredTracks();
+        if (pending.isEmpty()) return;
+        String sig = ds.getDownloadScope() + ":" + pending.size() + ":" + pending.get(0).id;
+        if (!ds.shouldPromptSig(sig)) return;
+        ds.markPromptedSig(sig);
+        promptDownloadTracks("Из твоих плейлистов, рекомендаций и их артистов", pending, true);
+    }
+
+    void promptDownloadTracks(String sourceLabel, List<Track> tracks, boolean forceShow) {
+        if (isFinishing() || isDestroyed() || tracks == null || tracks.isEmpty()) return;
+        DeviceSync ds = DeviceSync.get(this);
+        if (!forceShow && !ds.isAskBeforeDownload()) return;
+        List<Track> missing = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Track t : tracks) {
+            if (t == null || t.id == null || t.id.isEmpty() || seen.contains(t.id)) continue;
+            seen.add(t.id);
+            if (!LocalLibrary.has(this, t.id)) missing.add(t);
+        }
+        if (missing.isEmpty() || downloadPromptShowing) return;
+        int approxMb = Math.max(1, Math.round(missing.size() * 3.2f));
+        downloadPromptShowing = true;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Скачать треки для оффлайна?")
+                .setMessage(sourceLabel + "\n\nНовых треков: " + missing.size() + " " + UiKit.tracksWord(missing.size())
+                        + " (~" + approxMb + " МБ).\nБез скачки они всё равно играют онлайн (стриминг).")
+                .setPositiveButton("Скачать", (d, w) -> {
+                    int added = ds.downloadTracks(missing);
+                    toast(added > 0 ? ("Добавлено в загрузку: " + added + " " + UiKit.tracksWord(added))
+                            : "Все треки уже на устройстве");
+                })
+                .setNegativeButton("Не сейчас", null)
+                .setNeutralButton("Не спрашивать", (d, w) -> {
+                    ds.setAskBeforeDownload(false);
+                    toast("Запросы отключены (можно включить в Настройках)");
+                })
+                .setOnDismissListener(d -> downloadPromptShowing = false)
+                .show();
+    }
+
+    void openAutoDownloadDialog(Runnable afterChange) {
+        DeviceSync ds = DeviceSync.get(this);
+        String[] items = {
+                "Вкл: рекомендации + плейлисты + их артисты",
+                "Вкл: только плейлисты + лайки + их артисты",
+                "Выкл: только стриминг (спрашивать перед скачкой)"
+        };
+        int cur = !ds.isAutoDownloadEnabled() ? 2
+                : (ds.getDownloadScope() == DeviceSync.SCOPE_PLAYLISTS_ONLY ? 1 : 0);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Автоскачка для оффлайна")
+                .setSingleChoiceItems(items, cur, (d, which) -> {
+                    if (which == 0) {
+                        ds.setDownloadScope(DeviceSync.SCOPE_RECS_PLAYLISTS);
+                        ds.setAutoDownloadEnabled(true);
+                        ds.setAskBeforeDownload(true);
+                        toast("Автоскачка: рекомендации + плейлисты + их артисты");
+                    } else if (which == 1) {
+                        ds.setDownloadScope(DeviceSync.SCOPE_PLAYLISTS_ONLY);
+                        ds.setAutoDownloadEnabled(true);
+                        ds.setAskBeforeDownload(true);
+                        toast("Автоскачка: только плейлисты + лайки + их артисты");
+                    } else {
+                        ds.setAutoDownloadEnabled(false);
+                        toast("Автоскачка выключена — треки стримятся");
+                    }
+                    d.dismiss();
+                    if (afterChange != null) afterChange.run();
+                })
+                .setNegativeButton("Отмена", null)
                 .show();
     }
 
@@ -1680,7 +1898,10 @@ public class MainActivity extends Activity {
         String name = t.artistMain();
         if (name == null || name.isEmpty()) return;
         String uri = t.artistUri == null ? "" : t.artistUri;
-        if (!uri.startsWith("spotify:artist:")) uri = artistUriFromCache(name);
+        if (!uri.startsWith("spotify:artist:")) {
+            String cachedUri = artistUriFromCache(name);
+            if (!cachedUri.isEmpty()) uri = cachedUri;
+        }
         List<Track> known = new ArrayList<>();
         for (Track x : mergedLibrary()) {
             if (x != null && name.equalsIgnoreCase(x.artistMain())) known.add(x);
@@ -1748,15 +1969,23 @@ public class MainActivity extends Activity {
                     toast(e2 == null ? "В плейлисте нет доступных треков" : e2);
                     return;
                 }
+                if (res.total > 0 || !res.tracks.isEmpty()) {
+                    SpotifySync.updatePlaylistCount(getApplicationContext(), e.uri, res.total > 0 ? res.total : res.tracks.size());
+                }
                 String sub = e.owner.isEmpty() ? "Плейлист Spotify" : e.owner;
                 int shown = res.tracks.size();
-                if (res.total > shown) {
-                    sub = sub + " · показано " + shown + " из " + res.total;
-                } else if (res.skipped > 0) {
-                    sub = sub + " · " + shown + " треков";
-                }
                 if (res.skipped > 0) toast("Недоступно в этом регионе/аккаунте: " + res.skipped);
-                openPage(new CollectionPage(this, CollectionPage.KIND_PLAYLIST, e.name, sub, e.art, res.tracks, null, null));
+                CollectionPage cp = new CollectionPage(this, CollectionPage.KIND_PLAYLIST, e.name, sub, e.art, res.tracks, null, null);
+                if (res.total > shown) {
+                    cp.totalCountOverride = res.total;
+                    cp.refresh();
+                }
+                openPage(cp);
+                String sig = "pl:" + e.uri + ":" + res.tracks.size();
+                if (DeviceSync.get(this).shouldPromptSig(sig)) {
+                    DeviceSync.get(this).markPromptedSig(sig);
+                    promptDownloadTracks("Плейлист «" + e.name + "»", res.tracks, false);
+                }
             });
         }, "sp-playlist").start();
     }
@@ -1764,7 +1993,16 @@ public class MainActivity extends Activity {
     void fetchTracks(final String query, final String mustContain, final java.util.function.Consumer<List<Track>> cb) {
         final String token = authToken;
         if (token == null || token.isEmpty()) {
-            cb.accept(new ArrayList<>());
+            new Thread(() -> {
+                List<Track> out = new ArrayList<>();
+                try {
+                    out.addAll(Recs.searchDeezer(query, 20));
+                } catch (Throwable e) {
+                    Log.w(TAG, "fetchTracks deezer: " + e);
+                }
+                final List<Track> res = out;
+                runOnUiThread(() -> cb.accept(res));
+            }, "sp-tracks-dz").start();
             return;
         }
         new Thread(() -> {
@@ -1788,6 +2026,30 @@ public class MainActivity extends Activity {
             final List<Track> res = out;
             runOnUiThread(() -> cb.accept(res));
         }, "sp-tracks").start();
+    }
+
+    void openFriendProfile(Social.Friend f) {
+        if (f == null || f.id == null || f.id.isEmpty()) return;
+        hideKeyboard();
+        openFriendPage = new FriendProfilePage(this, f.id);
+        friendHost.removeAllViews();
+        friendHost.addView(openFriendPage.root, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        friendHost.setVisibility(View.VISIBLE);
+        friendHost.setAlpha(0f);
+        friendHost.setTranslationX(dp(26));
+        friendHost.animate().alpha(1f).translationX(0f).setDuration(200).start();
+    }
+
+    void refreshFriendProfile() {
+        if (openFriendPage != null) openFriendPage.refresh(false);
+    }
+
+    void closeFriendProfile() {
+        openFriendPage = null;
+        if (friendHost != null) {
+            friendHost.setVisibility(View.GONE);
+            friendHost.removeAllViews();
+        }
     }
 
     void openPage(CollectionPage p) {

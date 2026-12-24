@@ -21,6 +21,7 @@ final class PlayerOverlay {
     private LinearLayout col;
     private View bg;
     private ImageView fullBleedBg;
+    private VinylDiscView vinylDisc;
     private ImageView close, art, heart, play, shuffle, prev, next, repeat, mic, statusIcon, nextArt, dlIcon;
     private TextView title, artist, pos, dur, source, statusText, statusDetail, statusPct, nextTitle, nextArtist, dlLabel;
     private ProgressView progress;
@@ -46,7 +47,7 @@ final class PlayerOverlay {
         root.addView(fullBleedBg, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (isFullBleed) {
             View scrim = new View(a);
-            scrim.setBackground(new GradientDrawable3(0x55000000, 0xBB000000, 0xF5000000));
+            scrim.setBackground(new GradientDrawable3(0x99000000, 0xBB000000, 0xF5000000));
             root.addView(scrim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
@@ -83,24 +84,34 @@ final class PlayerOverlay {
         top.addView(mic);
         col.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // ---- обложка
+        // ---- обложка (обычная / виниловая пластинка с обложкой-яблоком по центру / скрыта в fullbleed)
         FrameLayout artWrap = new FrameLayout(a);
+        artWrap.setClipChildren(false);
+        artWrap.setClipToPadding(false);
+        String pStyle = ThemeEngine.current().playerStyle;
         art = new ImageView(a);
         art.setScaleType(ImageView.ScaleType.CENTER_CROP);
         art.setBackgroundColor(UiKit.ART_PLACEHOLDER);
         art.setElevation(a.dp(14));
-        float coverRad = "vinyl".equals(ThemeEngine.current().playerStyle)
-                ? (coverPx / (2f * a.getResources().getDisplayMetrics().density))
-                : ThemeEngine.current().coverRadiusDp;
-        UiKit.round(a, art, coverRad);
-        artWrap.addView(art, new FrameLayout.LayoutParams(coverPx, coverPx, Gravity.CENTER));
+        if ("vinyl".equals(pStyle)) {
+            vinylDisc = new VinylDiscView(a, coverPx);
+            artWrap.addView(vinylDisc, new FrameLayout.LayoutParams(coverPx, coverPx, Gravity.CENTER));
+            art.setVisibility(View.GONE);
+        } else {
+            UiKit.round(a, art, ThemeEngine.current().coverRadiusDp);
+            artWrap.addView(art, new FrameLayout.LayoutParams(coverPx, coverPx, Gravity.CENTER));
+        }
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, coverPx);
-        alp.setMargins(0, a.dp(12), 0, 0);
-        if ("fullbleed".equals(ThemeEngine.current().playerStyle)) artWrap.setVisibility(View.GONE);
-        col.addView(artWrap, alp);
-
-        View flex = new View(a);
-        col.addView(flex, new LinearLayout.LayoutParams(1, 0, 1f));
+        alp.setMargins(0, a.dp(8), 0, a.dp(8));
+        if ("fullbleed".equals(pStyle)) {
+            artWrap.setVisibility(View.GONE);
+            col.addView(artWrap, alp);
+            col.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 1f));
+        } else {
+            col.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 0.45f));
+            col.addView(artWrap, alp);
+            col.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 0.55f));
+        }
 
         // ---- название / артист / лайк
         LinearLayout titleRow = new LinearLayout(a);
@@ -137,7 +148,7 @@ final class PlayerOverlay {
         // ---- карточка пробной версии (текст + прогресс-бар загрузки)
         statusCard = new LinearLayout(a);
         statusCard.setOrientation(LinearLayout.VERTICAL);
-        statusCard.setBackground(UiKit.gd(a, UiKit.WHITE8, 8f));
+        statusCard.setBackground(UiKit.gd(a, UiKit.WHITE8, ThemeEngine.current().cardRadiusDp));
         statusCard.setPadding(a.dp(12), a.dp(9), a.dp(12), a.dp(9));
         LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sclp.setMargins(0, a.dp(10), 0, 0);
@@ -240,7 +251,7 @@ final class PlayerOverlay {
         // ---- «Далее в очереди»
         nextRow = new LinearLayout(a);
         nextRow.setOrientation(LinearLayout.VERTICAL);
-        nextRow.setBackground(UiKit.gd(a, UiKit.WHITE8, 8f));
+        nextRow.setBackground(UiKit.gd(a, UiKit.WHITE8, ThemeEngine.current().cardRadiusDp));
         nextRow.setPadding(a.dp(10), a.dp(7), a.dp(10), a.dp(7));
         nextRow.setClickable(true);
         nextRow.setOnClickListener(v -> a.nextTrack());
@@ -279,10 +290,11 @@ final class PlayerOverlay {
         bottomRow.setOrientation(LinearLayout.HORIZONTAL);
         bottomRow.setGravity(Gravity.CENTER);
 
+        float btnRad = ThemeEngine.current().chipRadiusDp;
         LinearLayout addPlBtn = new LinearLayout(a);
         addPlBtn.setOrientation(LinearLayout.HORIZONTAL);
         addPlBtn.setGravity(Gravity.CENTER_VERTICAL);
-        addPlBtn.setBackground(UiKit.gd(a, UiKit.WHITE12, 20f));
+        addPlBtn.setBackground(UiKit.gd(a, UiKit.WHITE12, btnRad));
         addPlBtn.setPadding(a.dp(12), a.dp(9), a.dp(14), a.dp(9));
         addPlBtn.setClickable(true);
         addPlBtn.setOnClickListener(v -> a.openAddToPlaylistDialog(a.currentTrack()));
@@ -297,7 +309,7 @@ final class PlayerOverlay {
         dlBtn = new LinearLayout(a);
         dlBtn.setOrientation(LinearLayout.HORIZONTAL);
         dlBtn.setGravity(Gravity.CENTER_VERTICAL);
-        dlBtn.setBackground(UiKit.gd(a, UiKit.WHITE12, 20f));
+        dlBtn.setBackground(UiKit.gd(a, UiKit.WHITE12, btnRad));
         dlBtn.setPadding(a.dp(12), a.dp(9), a.dp(14), a.dp(9));
         dlBtn.setClickable(true);
         dlBtn.setOnClickListener(v -> a.downloadOrExportCurrentTrack());
@@ -313,7 +325,7 @@ final class PlayerOverlay {
         LinearLayout lyricsBtn = new LinearLayout(a);
         lyricsBtn.setOrientation(LinearLayout.HORIZONTAL);
         lyricsBtn.setGravity(Gravity.CENTER_VERTICAL);
-        lyricsBtn.setBackground(UiKit.gd(a, UiKit.WHITE12, 20f));
+        lyricsBtn.setBackground(UiKit.gd(a, UiKit.WHITE12, btnRad));
         lyricsBtn.setPadding(a.dp(12), a.dp(9), a.dp(14), a.dp(9));
         lyricsBtn.setClickable(true);
         lyricsBtn.setOnClickListener(v -> a.openLyricsFromPlayer());
@@ -347,6 +359,26 @@ final class PlayerOverlay {
 
     void setVisible(boolean visible) {
         root.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible && vinylDisc != null) vinylDisc.setSpinning(false);
+    }
+
+    void pauseAnim() {
+        if (vinylDisc != null) vinylDisc.setSpinning(false);
+    }
+
+    private void loadArtwork(String url) {
+        if (vinylDisc != null) {
+            vinylDisc.clearArt();
+            ArtLoader.load(a, vinylDisc.labelView(), url);
+        } else {
+            art.setImageDrawable(null);
+            art.setBackgroundColor(UiKit.ART_PLACEHOLDER);
+            ArtLoader.load(a, art, url);
+        }
+        if (fullBleedBg != null && fullBleedBg.getVisibility() == View.VISIBLE) {
+            fullBleedBg.setImageDrawable(null);
+            ArtLoader.load(a, fullBleedBg, url);
+        }
     }
 
     boolean isVisible() {
@@ -374,10 +406,7 @@ final class PlayerOverlay {
         shownKey = key;
         title.setText(t.title);
         artist.setText(t.artists);
-        art.setImageDrawable(null);
-        art.setBackgroundColor(UiKit.ART_PLACEHOLDER);
-        ArtLoader.load(a, art, t.art);
-        if (fullBleedBg != null && fullBleedBg.getVisibility() == View.VISIBLE) ArtLoader.load(a, fullBleedBg, t.art);
+        loadArtwork(t.art);
         a.scrubbing = false;
         pos.setText("0:00");
         long d = t.durationMs > 0 ? t.durationMs : 30000;
@@ -392,9 +421,7 @@ final class PlayerOverlay {
         shownKey = key;
         title.setText(r.title);
         artist.setText(r.artist);
-        art.setImageDrawable(null);
-        art.setBackgroundColor(UiKit.ART_PLACEHOLDER);
-        ArtLoader.load(a, art, r.artUri);
+        loadArtwork(r.artUri);
         a.scrubbing = false;
         long d = r.durationMs;
         pos.setText(UiKit.fmt(r.positionMs));
@@ -438,9 +465,13 @@ final class PlayerOverlay {
             play.setImageResource(r.playing ? R.drawable.encore_icon_pause : R.drawable.encore_icon_play);
             play.setAlpha(1f);
             play.invalidate();
+            if (vinylDisc != null) vinylDisc.setSpinning(r.playing && isVisible());
             return;
         }
-        if (s == null || s.track == null) return;
+        if (s == null || s.track == null) {
+            if (vinylDisc != null) vinylDisc.setSpinning(false);
+            return;
+        }
         long d = s.duration();
         long p = Math.min(s.positionMs(), d);
         if (!scrubbing) {
@@ -451,6 +482,7 @@ final class PlayerOverlay {
         play.setImageResource(s.playing ? R.drawable.encore_icon_pause : R.drawable.encore_icon_play);
         play.setAlpha(s.preparing ? 0.45f : 1f);
         play.invalidate();
+        if (vinylDisc != null) vinylDisc.setSpinning(s.playing && isVisible());
     }
 
     /** Кнопки, статус загрузки и очередь. */
@@ -494,10 +526,9 @@ final class PlayerOverlay {
         SyncStatus.State st = a.syncState;
         boolean local = s.local || LocalLibrary.has(a, t.id);
 
-        // очередь (в режиме minimal скрывается для чистого минимализма)
-        if (s.queue.size() > 1 && !"minimal".equals(ThemeEngine.current().playerStyle)) {
-            int ni = (s.index + 1) % s.queue.size();
-            Track nt = s.queue.get(ni);
+        // очередь (в режиме minimal скрывается для чистого минимализма; при shuffle показывает реальный следующий трек)
+        Track nt = s.peekNext();
+        if (nt != null && !"minimal".equals(ThemeEngine.current().playerStyle)) {
             nextRow.setVisibility(View.VISIBLE);
             nextTitle.setText(nt.title);
             nextArtist.setText(nt.artists);

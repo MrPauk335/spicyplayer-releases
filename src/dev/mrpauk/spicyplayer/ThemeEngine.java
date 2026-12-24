@@ -268,6 +268,22 @@ public final class ThemeEngine {
         init(c);
     }
 
+    public static boolean hasOverrides(Context c) {
+        SharedPreferences sp = c.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        return !sp.getString("ov_player", "").isEmpty()
+                || !sp.getString("ov_nav", "").isEmpty()
+                || !sp.getString("ov_mini", "").isEmpty()
+                || !sp.getString("ov_home", "").isEmpty();
+    }
+
+    public static void clearOverrides(Context c) {
+        c.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                .edit()
+                .remove("ov_player").remove("ov_nav").remove("ov_mini").remove("ov_home")
+                .apply();
+        init(c);
+    }
+
     public static Theme saveCustomJson(Context c, String rawJson) throws Exception {
         JSONObject o = new JSONObject(rawJson);
         Theme t = Theme.fromJson(o, true);
