@@ -1,10 +1,14 @@
 package dev.mrpauk.spicyplayer;
 
 import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
@@ -23,10 +27,13 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.List;
 
 /**
  * Автоматические облачные обновления SpicyPlayer через GitHub Releases:
@@ -57,6 +64,43 @@ final class Updater {
 
     private static volatile boolean checking = false;
     private static volatile boolean downloading = false;
+    private static WeakReference<MainActivity> activeAct = new WeakReference<>(null);
+    private static volatile File lastApkFile = null;
+
+    static MainActivity currentActivity() {
+        return activeAct.get();
+    }
+
+    static void onInstallSuccess(Context c) {
+        MainActivity a = activeAct.get();
+        if (a != null && !a.isFinishing()) {
+            a.runOnUiThread(() -> a.toast("Обновление установлено!"));
+        }
+    }
+
+    static void onInstallFailed(Context c, final String err) {
+        final MainActivity a = activeAct.get();
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
+        a.runOnUiThread(() -> {
+            if ("Установка отменена".equals(err)) {
+                a.toast(err);
+                return;
+            }
+            AlertDialog.Builder b = new AlertDialog.Builder(a)
+                    .setTitle("Не удалось установить обновление")
+                    .setMessage(err + "\n\nМожно попробовать запасной установщик или открыть страницу релиза.")
+                    .setNegativeButton("Закрыть", null)
+                    .setNeutralButton("Открыть GitHub", (d, w) -> {
+                        try {
+                            a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(DOWNLOAD_PAGE_URL)));
+                        } catch (Throwable ignored) {}
+                    });
+            if (lastApkFile != null && lastApkFile.exists()) {
+                b.setPositiveButton("Запасной способ", (d, w) -> launchActionViewFallback(a));
+            }
+            b.show();
+        });
+    }
 
     private Updater() {}
 
@@ -228,12 +272,16 @@ final class Updater {
         dlg.show();
 
         final Context app = a.getApplicationContext();
+        activeAct = new WeakReference<>(a);
         new Thread(() -> {
-            File tmp = new File(LocalLibrary.baseDir(app), "update.apk.part");
-            File dst = new File(LocalLibrary.baseDir(app), ApkProvider.FILE_NAME);
+            // Храним во внутреннем cacheDir: нет тормозов и зависаний FUSE/Scoped Storage при передаче в PackageInstaller
+            File tmp = new File(app.getCacheDir(), "update.apk.part");
+            File dst = new File(app.getCacheDir(), ApkProvider.FILE_NAME);
+            File legacyDst = new File(LocalLibrary.baseDir(app), ApkProvider.FILE_NAME);
             String err = null;
             try {
                 if (tmp.exists()) tmp.delete();
+                if (legacyDst.exists()) legacyDst.delete();
                 HttpURLConnection c = openWithRedirects(info.url);
                 int code = c.getResponseCode();
                 if (code >= 400) throw new Exception("HTTP " + code);
@@ -275,32 +323,81 @@ final class Updater {
                 }
                 if (dst.exists()) dst.delete();
                 if (!tmp.renameTo(dst)) throw new Exception("не удалось сохранить update.apk");
+                lastApkFile = dst;
+                a.runOnUiThread(() -> {
+                    bar.setIndeterminate(true);
+                    statusTv.setText("Подготовка установщика…");
+                });
+                commitPackageInstaller(app, dst);
             } catch (Throwable e) {
                 if (tmp.exists()) tmp.delete();
                 err = e.getMessage();
-                Log.w(TAG, "updater download: " + e);
+                Log.w(TAG, "updater download/install: " + e);
             }
             downloading = false;
             final String ferr = err;
             a.runOnUiThread(() -> {
                 try { dlg.dismiss(); } catch (Throwable ignored) {}
                 if (ferr != null) {
-                    a.toast("Ошибка обновления: " + ferr);
-                    return;
+                    if (lastApkFile != null && lastApkFile.exists() && ferr.contains("Session")) {
+                        launchActionViewFallback(a);
+                    } else {
+                        a.toast("Ошибка обновления: " + ferr);
+                    }
                 }
-                launchInstaller(a);
             });
         }, "sp-updater-dl").start();
     }
 
-    private static void launchInstaller(MainActivity a) {
+    /** Установка через PackageInstaller.Session — не зависает на «Подготовке установки» на Android 14–16 (Samsung One UI). */
+    private static void commitPackageInstaller(Context app, File apk) throws Exception {
+        PackageInstaller pi = app.getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(app.getPackageName());
+        params.setSize(apk.length());
+        if (Build.VERSION.SDK_INT >= 31) {
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+        }
+        int sessionId = pi.createSession(params);
+        PackageInstaller.Session session = pi.openSession(sessionId);
         try {
+            try (OutputStream out = session.openWrite("base.apk", 0, apk.length());
+                 FileInputStream in = new FileInputStream(apk)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                session.fsync(out);
+            }
+            Intent cb = new Intent(app, InstallReceiver.class).setAction(InstallReceiver.ACTION);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
+            PendingIntent pending = PendingIntent.getBroadcast(app, sessionId, cb, flags);
+            session.commit(pending.getIntentSender());
+        } catch (Throwable e) {
+            try { session.abandon(); } catch (Throwable ignored) {}
+            throw e;
+        } finally {
+            try { session.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Запасной способ через ACTION_VIEW с явным grantUriPermission на все подходящие установщики. */
+    private static void launchActionViewFallback(MainActivity a) {
+        try {
+            Uri uri = ApkProvider.updateUri();
             Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(ApkProvider.updateUri(), "application/vnd.android.package-archive");
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            List<ResolveInfo> res = a.getPackageManager().queryIntentActivities(i, PackageManager.MATCH_DEFAULT_ONLY);
+            for (ResolveInfo ri : res) {
+                if (ri != null && ri.activityInfo != null) {
+                    a.grantUriPermission(ri.activityInfo.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
+            }
             a.startActivity(i);
         } catch (Throwable e) {
-            Log.w(TAG, "launchInstaller: " + e);
+            Log.w(TAG, "launchActionViewFallback: " + e);
             a.toast("Не удалось открыть установщик: " + e.getMessage());
         }
     }

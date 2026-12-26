@@ -134,8 +134,8 @@ public final class YouTubeAudio {
     private static JSONObject post(String url, JSONObject body, Client cl, String origin) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(25000);
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(12000);
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json");
@@ -501,26 +501,29 @@ public final class YouTubeAudio {
                     attempt++;
                     HttpURLConnection c = null;
                     try {
-                        c = (HttpURLConnection) new URL(s.url).openConnection();
-                        c.setConnectTimeout(15000);
-                        c.setReadTimeout(30000);
+                        String reqUrl = (attempt == 2)
+                                ? (s.url + (s.url.contains("?") ? "&" : "?") + "range=" + pos + "-" + end)
+                                : s.url;
+                        c = (HttpURLConnection) new URL(reqUrl).openConnection();
+                        c.setConnectTimeout(10000);
+                        c.setReadTimeout(20000);
                         c.setRequestProperty("User-Agent", s.ua);
-                        c.setRequestProperty("Range", "bytes=" + pos + "-" + end);
+                        if (attempt != 2) c.setRequestProperty("Range", "bytes=" + pos + "-" + end);
                         int code = c.getResponseCode();
                         if (code == 403 || code == 410) {
                             String body = "";
                             try { InputStream es = c.getErrorStream(); if (es != null) body = readAll(es); } catch (Throwable ignored) {}
                             body = body.replace('\n', ' ');
-                            android.util.Log.w(TAG, "yt chunk pos=" + pos + " HTTP " + code + " msg=" + c.getResponseMessage()
+                            android.util.Log.w(TAG, "yt chunk pos=" + pos + " try=" + attempt + " HTTP " + code + " msg=" + c.getResponseMessage()
                                     + " body=" + body.substring(0, Math.min(200, body.length())));
-                            if (attempt <= 2) {
+                            if (attempt < 2) {
                                 c.disconnect();
-                                try { Thread.sleep(1200L * attempt); } catch (InterruptedException ie) { throw new IOException("отменено"); }
+                                try { Thread.sleep(600L); } catch (InterruptedException ie) { throw new IOException("отменено"); }
                                 continue;
                             }
                             throw new UrlExpiredException("HTTP " + code);
                         }
-                        if (code == 200 && pos > 0) throw new UrlExpiredException("сервер отдал файл целиком");
+                        if (code == 200 && pos > 0 && attempt != 2) throw new UrlExpiredException("сервер отдал файл целиком");
                         if (code != 206 && code != 200) throw new IOException("HTTP " + code);
                         long written = 0;
                         try (InputStream in = c.getInputStream()) {
@@ -601,7 +604,8 @@ public final class YouTubeAudio {
             // на «Чайлдфри» — «(инструментал)», на «Монополию» — «Текст песни» с чужим звуком
             "пианино", "piano", "synthesia", "tutorial", "туториал", "урок", "уроки", "разбор", "табы", "таб ", "аккорды",
             "как играть", "гитара", "гитаре", "guitar", "drum", "барабаны", "metallica", "оркестр", "хор", "перевод",
-            "на украинском", "українською", "диско-версия", "mood", "deep house", "phonk"
+            "на украинском", "українською", "диско-версия", "mood", "deep house", "phonk",
+            "нейро", "ai cover", "голосами", "на русском", "озвучка"
     };
     private static final String[] GOOD_CHANNELS = { "topic", "official", "официальн", "records", "music", "musicvideo" };
     private static final String[] GOOD_TITLE_WORDS = { "официальное видео", "официальный", "official", "премьера", "премьера песни", "клип" };
@@ -644,6 +648,128 @@ public final class YouTubeAudio {
         return n;
     }
 
+    /** Транслитерация кириллицы в латиницу: «Монеточка» → «monetochka», «Король и Шут» → «korol i shut». */
+    static String translitRuToLat(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() * 2);
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case 'а': sb.append('a'); break;
+                case 'б': sb.append('b'); break;
+                case 'в': sb.append('v'); break;
+                case 'г': sb.append('g'); break;
+                case 'д': sb.append('d'); break;
+                case 'е': sb.append('e'); break;
+                case 'ё': sb.append('e'); break;
+                case 'ж': sb.append("zh"); break;
+                case 'з': sb.append('z'); break;
+                case 'и': sb.append('i'); break;
+                case 'й': sb.append('y'); break;
+                case 'к': sb.append('k'); break;
+                case 'л': sb.append('l'); break;
+                case 'м': sb.append('m'); break;
+                case 'н': sb.append('n'); break;
+                case 'о': sb.append('o'); break;
+                case 'п': sb.append('p'); break;
+                case 'р': sb.append('r'); break;
+                case 'с': sb.append('s'); break;
+                case 'т': sb.append('t'); break;
+                case 'у': sb.append('u'); break;
+                case 'ф': sb.append('f'); break;
+                case 'х': sb.append('h'); break;
+                case 'ц': sb.append("ts"); break;
+                case 'ч': sb.append("ch"); break;
+                case 'ш': sb.append("sh"); break;
+                case 'щ': sb.append("shch"); break;
+                case 'ъ': case 'ь': break;
+                case 'ы': sb.append('y'); break;
+                case 'э': sb.append('e'); break;
+                case 'ю': sb.append("yu"); break;
+                case 'я': sb.append("ya"); break;
+                case 'і': case 'ї': sb.append('i'); break;
+                case 'є': sb.append('e'); break;
+                case 'ґ': sb.append('g'); break;
+                default: sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Фонетическая нормализация для сравнения латинской транслитерации Spotify с кириллицей YouTube. */
+    static String normPhonetic(String s) {
+        String t = translitRuToLat(normFull(s));
+        if (t.isEmpty()) return "";
+        t = t.replace("shch", "s").replace("sch", "s").replace("sh", "s").replace("ch", "c")
+                .replace("zh", "j").replace("kh", "h").replace("ph", "f").replace("ck", "k")
+                .replace("qu", "k").replace("tz", "ts").replace("x", "ks").replace("w", "v")
+                .replace("oo", "u").replace("ee", "i").replace("iy", "y").replace("ij", "y")
+                .replace("yi", "y").replace("ey", "y").replace("ya", "a").replace("ia", "a")
+                .replace("yu", "u").replace("iu", "u").replace("ye", "e").replace("ie", "e")
+                .replace("y", "i");
+        StringBuilder sb = new StringBuilder(t.length());
+        char prev = 0;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c != prev || c == ' ') sb.append(c);
+            prev = c;
+        }
+        return sb.toString().replaceAll("\\s+", " ").trim();
+    }
+
+    /** Проверка совпадения исполнителя (с учётом кириллица↔латиница транслитерации и всех соавторов). */
+    private static double artistMatchScore(String titleFull, String ch, String trackArtists) {
+        if (trackArtists == null || trackArtists.trim().isEmpty()) return 1.0;
+        String hayRaw = titleFull + " " + ch;
+        String hayTr = normPhonetic(hayRaw);
+        Set<String> hayWordsTr = words(hayTr);
+        String[] parts = trackArtists.split(",");
+        double best = 0.0;
+        for (String p : parts) {
+            String aRaw = norm(p);
+            if (aRaw.isEmpty()) continue;
+            if (titleFull.contains(aRaw) || ch.contains(aRaw)) return 1.0;
+            String aTr = normPhonetic(aRaw);
+            if (!aTr.isEmpty() && (hayTr.contains(aTr) || (aTr.length() >= 4 && hayTr.replace(" ", "").contains(aTr.replace(" ", ""))))) {
+                return 1.0;
+            }
+            Set<String> aw = words(aTr);
+            if (!aw.isEmpty()) {
+                int hit = common(aw, hayWordsTr);
+                if (hit > 0) {
+                    best = Math.max(best, (double) hit / aw.size());
+                } else if (aTr.length() >= 5) {
+                    // Небольшой запас на нестандартную транслитерацию (напр. Dolphin/Delfin, Aria/Ariya)
+                    for (String hw : hayWordsTr) {
+                        if (hw.length() < 4) continue;
+                        if (editDist(aTr, hw) <= (aTr.length() >= 7 ? 2 : 1)) {
+                            best = Math.max(best, 0.85);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private static int editDist(String a, String b) {
+        int n = a.length(), m = b.length();
+        if (Math.abs(n - m) > 2) return 9;
+        int[] prev = new int[m + 1];
+        int[] cur = new int[m + 1];
+        for (int j = 0; j <= m; j++) prev[j] = j;
+        for (int i = 1; i <= n; i++) {
+            cur[0] = i;
+            for (int j = 1; j <= m; j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+            }
+            int[] tmp = prev; prev = cur; cur = tmp;
+        }
+        return prev[m];
+    }
+
     static double scoreCandidate(Cand c, String trackTitle, String trackArtists, long durationMs) {
         String rawTitle = c.title == null ? "" : c.title.toLowerCase(Locale.ROOT);
         String rawCh = c.channel == null ? "" : c.channel.toLowerCase(Locale.ROOT);
@@ -668,20 +794,20 @@ public final class YouTubeAudio {
         double trel = 0;
         Set<String> tw = words(tFull);
         if (!tw.isEmpty()) trel = (double) common(tw, words(titleFull)) / tw.size();
+        if (trel < 1.0 && !tFull.isEmpty()) {
+            Set<String> twp = words(normPhonetic(tFull));
+            Set<String> cwp = words(normPhonetic(titleFull));
+            if (!twp.isEmpty()) trel = Math.max(trel, (double) common(twp, cwp) / twp.size());
+        }
         if (!tTitle.isEmpty() && title.contains(tTitle)) trel = 1.0;
         boolean candInTrack = !titleFull.isEmpty() && tFull.contains(titleFull);
         if (trel < 0.5 && !candInTrack) return -100.0;
         double s = trel >= 0.999 ? 6.0 : 4.0 * trel;
         if (!tArtist.isEmpty()) {
-            if (titleFull.contains(tArtist) || ch.contains(tArtist)) {
-                s += 4;
-            } else {
-                Set<String> aw = words(tArtist);
-                if (!aw.isEmpty()) {
-                    Set<String> pool = words(titleFull + " " + ch);
-                    s += 2.0 * common(aw, pool) / aw.size();
-                }
-            }
+            double am = artistMatchScore(titleFull, ch, trackArtists);
+            // Строгий фильтр исполнителя: никогда не включаем чужой/NN трек с тем же названием (напр. MONATIK вместо Монеточки)
+            if (am <= 0.0) return -100.0;
+            s += (am >= 0.999 ? 4.0 : 3.0 * am);
         }
         for (String g : GOOD_CHANNELS) {
             if (ch.contains(g)) { s += 2; break; }

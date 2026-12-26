@@ -373,9 +373,55 @@ public final class SpotifySync {
         }
     }
 
+    public static boolean removeSavedTrack(Context c, String id) {
+        if (c == null || id == null || id.isEmpty()) return false;
+        try {
+            List<Track> cur = savedTracks(c);
+            boolean removed = false;
+            for (int i = cur.size() - 1; i >= 0; i--) {
+                Track t = cur.get(i);
+                if (t != null && id.equals(t.id)) {
+                    cur.remove(i);
+                    removed = true;
+                }
+            }
+            if (!removed) return false;
+            JSONObject o = new JSONObject();
+            o.put("tracks", Track.listToJson(cur));
+            o.put("updated", System.currentTimeMillis());
+            File tmp = new File(LocalLibrary.baseDir(c), "spotify_tracks.json.tmp");
+            try (FileOutputStream fo = new FileOutputStream(tmp)) {
+                fo.write(o.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            File dst = savedFile(c);
+            if (!tmp.renameTo(dst)) {
+                try (FileOutputStream fo = new FileOutputStream(dst)) {
+                    fo.write(o.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                tmp.delete();
+            }
+            LocalLibrary.export(c);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "removeSavedTrack: " + t);
+            return false;
+        }
+    }
+
     private static final int MAX_SAVED = 200;
 
     // =================================================================== sync
+
+    /** Быстрое получение текущего профиля Spotify (id, name) без полной синхронизации. */
+    public static String[] fetchMe(String auth) throws Exception {
+        if (auth == null || auth.isEmpty()) throw new SpotifyApi.AuthException("no token");
+        JSONObject resp = pathfinder("profileAttributes", HASH_PROFILE, new JSONObject(), auth);
+        JSONObject data = resp.optJSONObject("data");
+        JSONObject me = data == null ? null : data.optJSONObject("me");
+        JSONObject pr = me == null ? null : me.optJSONObject("profile");
+        if (pr == null) return new String[]{"", ""};
+        return new String[]{idOf(pr.optString("uri", "")), pr.optString("name", "")};
+    }
 
     /**
      * Полная синхронизация. Бросает {@link SpotifyApi.AuthException}, если токен протух.

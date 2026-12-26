@@ -8,11 +8,20 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Полный локальный бэкап и перенос профиля SpicyPlayer на другое устройство (без своего сервера):
@@ -32,6 +41,16 @@ final class BackupManager {
 
     static File writeBackup(Context c) throws Exception {
         Context app = c.getApplicationContext();
+        JSONObject root = buildJson(app, false);
+        File out = backupFile(app);
+        try (FileOutputStream fo = new FileOutputStream(out)) {
+            fo.write(root.toString(2).getBytes(StandardCharsets.UTF_8));
+        }
+        return out;
+    }
+
+    static JSONObject buildJson(Context c, boolean compact) throws Exception {
+        Context app = c.getApplicationContext();
         JSONObject root = new JSONObject();
         root.put("spicy_backup", 1);
         root.put("createdAt", System.currentTimeMillis());
@@ -49,7 +68,8 @@ final class BackupManager {
         sj.put("friends", new JSONArray(soc.getString("friends", "[]")));
         sj.put("outgoing", new JSONArray(soc.getString("outgoing", "[]")));
         File av = new File(app.getFilesDir(), "profile_avatar.jpg");
-        if (av.exists() && av.length() > 0 && av.length() < 512 * 1024) {
+        int avCap = compact ? 48 * 1024 : 512 * 1024;
+        if (av.exists() && av.length() > 0 && av.length() < avCap) {
             byte[] bytes = readBytes(av);
             sj.put("avatar_b64", Base64.encodeToString(bytes, Base64.NO_WRAP));
         }
@@ -58,14 +78,27 @@ final class BackupManager {
         // 2) Медиатека (лайки, недавние, поиски)
         SharedPreferences st = app.getSharedPreferences("sp_store", Context.MODE_PRIVATE);
         JSONObject stj = new JSONObject();
-        stj.put("liked", new JSONArray(st.getString("liked", "[]")));
-        stj.put("recent", new JSONArray(st.getString("recent", "[]")));
-        stj.put("searches", new JSONArray(st.getString("searches", "[]")));
+        stj.put("liked", trimArray(new JSONArray(st.getString("liked", "[]")), compact ? 80 : 1000));
+        stj.put("recent", trimArray(new JSONArray(st.getString("recent", "[]")), compact ? 40 : 1000));
+        stj.put("searches", trimArray(new JSONArray(st.getString("searches", "[]")), compact ? 20 : 200));
         root.put("store", stj);
 
         // 3) Свои плейлисты и Blend
         SharedPreferences pl = app.getSharedPreferences("sp_user_playlists", Context.MODE_PRIVATE);
-        root.put("playlists", new JSONArray(pl.getString("playlists", "[]")));
+        JSONArray pls = new JSONArray(pl.getString("playlists", "[]"));
+        if (compact) {
+            JSONArray cpls = new JSONArray();
+            for (int i = 0; i < Math.min(20, pls.length()); i++) {
+                JSONObject p = pls.optJSONObject(i);
+                if (p == null) continue;
+                JSONObject cp = new JSONObject(p.toString());
+                JSONArray tr = cp.optJSONArray("tracks");
+                if (tr != null) cp.put("tracks", trimArray(tr, 40));
+                cpls.put(cp);
+            }
+            pls = cpls;
+        }
+        root.put("playlists", pls);
 
         // 4) Выбранная тема и настройки конструктора UI
         SharedPreferences th = app.getSharedPreferences("sp_themes", Context.MODE_PRIVATE);
@@ -75,12 +108,66 @@ final class BackupManager {
         }
         if (th.contains("custom_themes")) thj.put("custom_themes", th.getString("custom_themes", "[]"));
         root.put("themes", thj);
+        return root;
+    }
 
-        File out = backupFile(app);
-        try (FileOutputStream fo = new FileOutputStream(out)) {
-            fo.write(root.toString(2).getBytes(StandardCharsets.UTF_8));
-        }
+    private static JSONArray trimArray(JSONArray src, int max) {
+        if (src == null || src.length() <= max) return src == null ? new JSONArray() : src;
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < max; i++) out.put(src.opt(i));
         return out;
+    }
+
+    /** Непрозрачный ключ MQTT-топика для облачной привязки к аккаунту Spotify (SHA-256). */
+    static String cloudKey(String spotifyUserId) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] d = md.digest(("spicyplayer-acct-v1:" + spotifyUserId.trim()).getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(32);
+        for (int i = 0; i < 16; i++) sb.append(String.format(java.util.Locale.US, "%02x", d[i]));
+        return sb.toString();
+    }
+
+    private static SecretKeySpec cloudAesKey(String spotifyUserId) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] key = md.digest(("spicyplayer-enc-v1:" + spotifyUserId.trim()).getBytes(StandardCharsets.UTF_8));
+        return new SecretKeySpec(key, "AES");
+    }
+
+    /** GZIP + AES-256-GCM упаковка бэкапа для retained-топика привязки к Spotify. */
+    static String encryptCloud(String json, String spotifyUserId) throws Exception {
+        ByteArrayOutputStream gz = new ByteArrayOutputStream();
+        try (GZIPOutputStream go = new GZIPOutputStream(gz)) {
+            go.write(json.getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] iv = new byte[12];
+        new SecureRandom().nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, cloudAesKey(spotifyUserId), new GCMParameterSpec(128, iv));
+        byte[] ct = cipher.doFinal(gz.toByteArray());
+        byte[] pack = new byte[iv.length + ct.length];
+        System.arraycopy(iv, 0, pack, 0, iv.length);
+        System.arraycopy(ct, 0, pack, iv.length, ct.length);
+        return "SP1:" + Base64.encodeToString(pack, Base64.NO_WRAP);
+    }
+
+    static String decryptCloud(String payload, String spotifyUserId) throws Exception {
+        if (payload == null || !payload.startsWith("SP1:")) throw new IllegalArgumentException("bad cloud payload");
+        byte[] pack = Base64.decode(payload.substring(4), Base64.DEFAULT);
+        if (pack.length < 16) throw new IllegalArgumentException("truncated cloud payload");
+        byte[] iv = new byte[12];
+        byte[] ct = new byte[pack.length - 12];
+        System.arraycopy(pack, 0, iv, 0, 12);
+        System.arraycopy(pack, 12, ct, 0, ct.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, cloudAesKey(spotifyUserId), new GCMParameterSpec(128, iv));
+        byte[] gzBytes = cipher.doFinal(ct);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (GZIPInputStream gi = new GZIPInputStream(new ByteArrayInputStream(gzBytes))) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = gi.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
     static final class RestoreResult {

@@ -54,8 +54,8 @@ public final class DeviceSync {
     private static final long RETRY_TTL_MS = 5 * 60 * 1000L;
     private static final long EVICT_TTL_MS = 7L * 24 * 3600 * 1000L;
     private static final String PREFS = "sp_device_sync";
-    /** Версия подбора аудио: 2 — альбомные треки YouTube Music + сверка длительности (см. YouTubeAudio). */
-    private static final int PICKER_VER = 2;
+    /** Версия подбора аудио: 3 — транслитерация кириллица↔латиница + строгий фильтр исполнителя (см. YouTubeAudio). */
+    private static final int PICKER_VER = 3;
     /** Файлы с другой длительностью (не студийная версия) перекачиваем: текст синхронизирован под версию Spotify. */
     private static final double DUR_TOL_SEC = 2.5;
 
@@ -143,10 +143,26 @@ public final class DeviceSync {
                         if (System.currentTimeMillis() - at < EVICT_TTL_MS) evicted.put(k, at);
                     }
                 }
+                String mq = sp.getString("manual_queue", "");
+                if (!mq.isEmpty()) {
+                    for (Track t : Track.listFromJson(new JSONArray(mq))) {
+                        if (t != null && t.id != null && !t.id.isEmpty() && !LocalLibrary.has(app, t.id)) {
+                            manualQueue.put(t.id, t);
+                        }
+                    }
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "device sync load: " + t);
             }
         }
+    }
+
+    private void saveManualQueue() {
+        try {
+            List<Track> list;
+            synchronized (lock) { list = new ArrayList<>(manualQueue.values()); }
+            sp.edit().putString("manual_queue", Track.listToJson(list).toString()).apply();
+        } catch (Throwable ignored) {}
     }
 
     private void saveFailed() {
@@ -334,17 +350,20 @@ public final class DeviceSync {
     public void downloadTrack(Track t) {
         if (t == null || t.id == null || t.id.isEmpty()) return;
         if (LocalLibrary.has(app, t.id)) return;
+        start();
         synchronized (lock) {
             failed.remove(t.id);
             evicted.remove(t.id);
             manualQueue.put(t.id, t);
         }
+        saveManualQueue();
         kick();
     }
 
     /** Скачать список треков (например, весь плейлист) для оффлайна. */
     public int downloadTracks(List<Track> list) {
         if (list == null || list.isEmpty()) return 0;
+        start();
         int added = 0;
         synchronized (lock) {
             for (Track t : list) {
@@ -356,7 +375,11 @@ public final class DeviceSync {
                 added++;
             }
         }
-        if (added > 0) kick();
+        if (added > 0) {
+            saveManualQueue();
+            writeState(System.currentTimeMillis(), getMaxMb());
+            kick();
+        }
         return added;
     }
 
@@ -405,6 +428,18 @@ public final class DeviceSync {
         }
         kick();
         return freed / (1024L * 1024L);
+    }
+
+    /** Пометить трек удалённым пользователем, чтобы автоскачка не перекачала его обратно. */
+    public void markDeleted(String id) {
+        if (id == null || id.isEmpty()) return;
+        synchronized (lock) {
+            manualQueue.remove(id);
+            evicted.put(id, System.currentTimeMillis());
+        }
+        saveManualQueue();
+        saveEvicted();
+        writeState(System.currentTimeMillis(), getMaxMb());
     }
 
     /** Разбудить планировщик (например, только что включили трек — он должен качаться первым). */
@@ -679,11 +714,13 @@ public final class DeviceSync {
             try {
                 if (part.exists()) part.delete();
             } catch (Throwable ignored) {}
+            boolean mqChanged = false;
             synchronized (lock) {
                 active.remove(t.id);
                 if (err == null) {
                     failed.remove(t.id);
                     evicted.remove(t.id);
+                    mqChanged = (manualQueue.remove(t.id) != null);
                     saveFailed();
                     saveEvicted();
                     Log.i(TAG, "device sync OK: " + t.id + " (" + t.title + ")");
@@ -698,6 +735,7 @@ public final class DeviceSync {
                     Log.w(TAG, "device sync FAIL: " + t.id + " (" + t.title + "): " + err);
                 }
             }
+            if (mqChanged) saveManualQueue();
             wake = true;
         }
     }

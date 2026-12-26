@@ -46,6 +46,24 @@ public final class LocalLibrary {
         return fileFor(c, id) != null;
     }
 
+    public static long fileSize(Context c, String id) {
+        File f = fileFor(c, id);
+        return f == null ? 0L : f.length();
+    }
+
+    /** Удалить скачанный файл трека с устройства (и недокачанный .part, если есть). */
+    public static boolean delete(Context c, String id) {
+        if (c == null || id == null || id.isEmpty()) return false;
+        File d = dir(c);
+        File f = new File(d, id + EXT);
+        File part = new File(d, id + EXT + ".part");
+        boolean ok = false;
+        if (f.exists()) ok = f.delete();
+        if (part.exists()) part.delete();
+        if (ok) Log.i(TAG, "local deleted: " + id);
+        return ok;
+    }
+
     public static int count(Context c) {
         File[] fs = dir(c).listFiles();
         if (fs == null) return 0;

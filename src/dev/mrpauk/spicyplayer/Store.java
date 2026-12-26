@@ -51,7 +51,69 @@ public final class Store {
         if (!removed) liked.add(0, t);
         sp(c).edit().putString("liked", Track.listToJson(liked).toString()).apply();
         LocalLibrary.export(c);
+        try { Social.get(c).scheduleCloudSync(); } catch (Throwable ignored) {}
         return !removed;
+    }
+
+    /** Одноразово перенести лайкнутые треки из Spotify в локальное «Мне нравится» при первой привязке аккаунта. */
+    public static int seedLikedFromSpotifyOnce(Context c, String spotifyUid, List<Track> spLiked) {
+        if (c == null || spotifyUid == null || spotifyUid.isEmpty() || spLiked == null || spLiked.isEmpty()) return 0;
+        SharedPreferences p = sp(c);
+        String flag = "sp_liked_seeded_" + spotifyUid.trim();
+        if (p.getBoolean(flag, false)) return 0;
+        List<Track> cur = getLiked(c);
+        java.util.Set<String> have = new java.util.HashSet<>();
+        for (Track t : cur) if (t != null && t.id != null) have.add(t.id);
+        int added = 0;
+        for (Track t : spLiked) {
+            if (t == null || t.id == null || t.id.isEmpty() || have.contains(t.id)) continue;
+            cur.add(t);
+            have.add(t.id);
+            added++;
+        }
+        p.edit()
+                .putString("liked", Track.listToJson(cur).toString())
+                .putBoolean(flag, true)
+                .apply();
+        if (added > 0) LocalLibrary.export(c);
+        return added;
+    }
+
+    public static boolean removeLiked(Context c, String id) {
+        if (c == null || id == null || id.isEmpty()) return false;
+        List<Track> liked = getLiked(c);
+        boolean removed = false;
+        for (int i = liked.size() - 1; i >= 0; i--) {
+            Track cur = liked.get(i);
+            if (cur != null && id.equals(cur.id)) {
+                liked.remove(i);
+                removed = true;
+            }
+        }
+        if (removed) {
+            sp(c).edit().putString("liked", Track.listToJson(liked).toString()).apply();
+            LocalLibrary.export(c);
+            try { Social.get(c).scheduleCloudSync(); } catch (Throwable ignored) {}
+        }
+        return removed;
+    }
+
+    public static boolean removeRecent(Context c, String id) {
+        if (c == null || id == null || id.isEmpty()) return false;
+        List<Track> recent = getRecent(c);
+        boolean removed = false;
+        for (int i = recent.size() - 1; i >= 0; i--) {
+            Track cur = recent.get(i);
+            if (cur != null && id.equals(cur.id)) {
+                recent.remove(i);
+                removed = true;
+            }
+        }
+        if (removed) {
+            sp(c).edit().putString("recent", Track.listToJson(recent).toString()).apply();
+            LocalLibrary.export(c);
+        }
+        return removed;
     }
 
     public static void addRecent(Context c, Track t) {

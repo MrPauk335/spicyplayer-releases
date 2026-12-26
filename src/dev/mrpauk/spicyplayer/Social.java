@@ -188,6 +188,14 @@ public final class Social {
 
     private String myId = "";
     private String myName = "Слушатель";
+    private String linkedSpotifyId = "";
+    private String linkedSpotifyName = "";
+    private String cloudTopic = "";
+    private boolean cloudGotRetained = false;
+    private boolean cloudChecked = false;
+    private long lastCloudSyncMs = 0;
+    private final Runnable cloudPushTask = this::pushCloudBackupNow;
+    private final Runnable cloudCheckTimeoutTask = this::onCloudCheckTimeout;
     private final List<Friend> friends = new ArrayList<>();
     private final List<Request> requests = new ArrayList<>();
     private final List<String> outgoing = new ArrayList<>();
@@ -277,6 +285,7 @@ public final class Social {
         mqtt.subscribe(PREFIX + "req/" + myId + "/+");
         mqtt.subscribe(PREFIX + "acc/" + myId + "/+");
         mqtt.subscribe(PREFIX + "pc/" + myId + "/status");
+        if (!cloudTopic.isEmpty()) mqtt.subscribe(cloudTopic);
         mqtt.start();
     }
 
@@ -346,6 +355,7 @@ public final class Social {
         }
         RoomInfo r = room;
         if (r != null && "guest".equals(r.role)) m.subscribe(PREFIX + "r/" + r.code);
+        if (!cloudTopic.isEmpty()) m.subscribe(cloudTopic);
     }
 
     // ------------------------------------------------------------ persistence
@@ -357,6 +367,14 @@ public final class Social {
             sp.edit().putString("id", myId).apply();
         }
         myName = sp.getString("name", "Слушатель");
+        linkedSpotifyId = sp.getString("linked_sp_id", "");
+        linkedSpotifyName = sp.getString("linked_sp_name", "");
+        lastCloudSyncMs = sp.getLong("cloud_sync_ms", 0);
+        if (!linkedSpotifyId.isEmpty()) {
+            try { cloudTopic = PREFIX + "acct/" + BackupManager.cloudKey(linkedSpotifyId); } catch (Throwable ignored) { cloudTopic = ""; }
+        } else {
+            cloudTopic = "";
+        }
         try {
             JSONArray a = new JSONArray(sp.getString("friends", "[]"));
             for (int i = 0; i < a.length(); i++) {
@@ -488,7 +506,175 @@ public final class Social {
         lastPresenceKey = "";
         if (room != null && "host".equals(room.role)) { room.hostName = myName; lastRoomCode = ""; }
         publishProfile();
+        scheduleCloudSync();
         fireChanged();
+    }
+
+    // ------------------------------------------------------------ привязка аккаунта к Spotify (облако MQTT + AES)
+
+    public boolean isSpotifyLinked() { return linkedSpotifyId != null && !linkedSpotifyId.isEmpty(); }
+    public String linkedSpotifyId() { return linkedSpotifyId == null ? "" : linkedSpotifyId; }
+    public String linkedSpotifyName() { return linkedSpotifyName == null ? "" : linkedSpotifyName; }
+    public long lastCloudSyncMs() { return lastCloudSyncMs; }
+
+    /** Привязать профиль SpicyPlayer к аккаунту Spotify и проверить облачный бэкап. */
+    public void linkSpotifyAccount(String spId, String spName) {
+        if (spId == null || spId.trim().isEmpty()) return;
+        final String cleanId = spId.trim();
+        final String cleanName = spName == null ? "" : spName.trim();
+        boolean changed = !cleanId.equals(linkedSpotifyId) || (!cleanName.isEmpty() && !cleanName.equals(linkedSpotifyName));
+        linkedSpotifyId = cleanId;
+        if (!cleanName.isEmpty()) linkedSpotifyName = cleanName;
+        sp.edit()
+                .putString("linked_sp_id", linkedSpotifyId)
+                .putString("linked_sp_name", linkedSpotifyName)
+                .apply();
+        try {
+            cloudTopic = PREFIX + "acct/" + BackupManager.cloudKey(linkedSpotifyId);
+        } catch (Throwable e) {
+            Log.w(TAG, "cloudKey: " + e);
+            return;
+        }
+        if (changed) {
+            cloudGotRetained = false;
+            cloudChecked = false;
+            fireChanged();
+        }
+        if (!cloudChecked && mqtt != null) {
+            mqtt.subscribe(cloudTopic);
+            main.removeCallbacks(cloudCheckTimeoutTask);
+            main.postDelayed(cloudCheckTimeoutTask, 6000);
+        }
+    }
+
+    public void unlinkSpotifyAccount() {
+        main.removeCallbacks(cloudPushTask);
+        main.removeCallbacks(cloudCheckTimeoutTask);
+        if (!cloudTopic.isEmpty() && mqtt != null) {
+            try { mqtt.unsubscribe(cloudTopic); } catch (Throwable ignored) {}
+        }
+        linkedSpotifyId = "";
+        linkedSpotifyName = "";
+        cloudTopic = "";
+        cloudGotRetained = false;
+        cloudChecked = false;
+        sp.edit().remove("linked_sp_id").remove("linked_sp_name").remove("cloud_prompted_id").apply();
+        fireChanged();
+    }
+
+    public void syncCloudNow() {
+        if (!isSpotifyLinked()) {
+            fireToast("Сначала войди в Spotify");
+            return;
+        }
+        main.removeCallbacks(cloudPushTask);
+        pushCloudBackupNow();
+        fireToast("Профиль сохранён в облако Spotify");
+    }
+
+    public void scheduleCloudSync() {
+        if (!isSpotifyLinked()) return;
+        main.removeCallbacks(cloudPushTask);
+        main.postDelayed(cloudPushTask, 4500);
+    }
+
+    private void onCloudCheckTimeout() {
+        if (cloudChecked || !isSpotifyLinked()) return;
+        cloudChecked = true;
+        if (!cloudGotRetained) {
+            pushCloudBackupNow();
+        }
+    }
+
+    private void pushCloudBackupNow() {
+        if (!isSpotifyLinked() || cloudTopic.isEmpty() || !connected) return;
+        final String spId = linkedSpotifyId;
+        final String topic = cloudTopic;
+        new Thread(() -> {
+            try {
+                String json = BackupManager.buildJson(app, true).toString();
+                String enc = BackupManager.encryptCloud(json, spId);
+                if (enc.length() > 220_000) {
+                    Log.w(TAG, "cloud backup too large: " + enc.length());
+                    return;
+                }
+                publish(topic, enc, true);
+                lastCloudSyncMs = System.currentTimeMillis();
+                sp.edit().putLong("cloud_sync_ms", lastCloudSyncMs).apply();
+                Log.i(TAG, "cloud backup pushed: " + enc.length() + " bytes");
+                fireChanged();
+            } catch (Throwable e) {
+                Log.w(TAG, "cloud backup push: " + e);
+            }
+        }, "sp-cloud-push").start();
+    }
+
+    private void handleCloudAccount(String payload) {
+        if (!isSpotifyLinked() || payload == null || payload.isEmpty()) return;
+        cloudGotRetained = true;
+        cloudChecked = true;
+        main.removeCallbacks(cloudCheckTimeoutTask);
+        final String spId = linkedSpotifyId;
+        new Thread(() -> {
+            try {
+                final String raw = BackupManager.decryptCloud(payload, spId);
+                final JSONObject root = new JSONObject(raw);
+                JSONObject sj = root.optJSONObject("social");
+                final String cloudId = sj == null ? "" : normalizeId(sj.optString("id", ""));
+                final String cloudName = sj == null ? "" : sj.optString("name", "Слушатель");
+                final int cloudFriends = (sj != null && sj.optJSONArray("friends") != null) ? sj.optJSONArray("friends").length() : 0;
+                final int cloudPls = root.optJSONArray("playlists") != null ? root.optJSONArray("playlists").length() : 0;
+                final int cloudLiked = (root.optJSONObject("store") != null && root.optJSONObject("store").optJSONArray("liked") != null)
+                        ? root.optJSONObject("store").optJSONArray("liked").length() : 0;
+                if (cloudId.isEmpty() || cloudId.equals(myId)) return;
+
+                boolean localFresh;
+                synchronized (Social.this) {
+                    localFresh = friends.isEmpty()
+                            && UserPlaylists.getAll(app).isEmpty()
+                            && Store.getLiked(app).isEmpty()
+                            && "Слушатель".equals(myName());
+                }
+                if (localFresh && (cloudFriends > 0 || cloudPls > 0 || cloudLiked > 0 || !"Слушатель".equals(cloudName))) {
+                    final BackupManager.RestoreResult res = BackupManager.restoreFromJson(app, raw);
+                    main.post(() -> {
+                        MainActivity a = actRef.get();
+                        String msg = "Профиль восстановлен из Spotify: " + res.name
+                                + " (" + res.friends + " др., " + res.playlists + " плейл.)";
+                        fireToast(msg);
+                        if (a != null && !a.isFinishing() && !a.isDestroyed()) a.recreate();
+                    });
+                    return;
+                }
+                if (cloudId.equals(sp.getString("cloud_prompted_id", ""))) return;
+                sp.edit().putString("cloud_prompted_id", cloudId).apply();
+                main.post(() -> {
+                    MainActivity a = actRef.get();
+                    if (a == null || a.isFinishing() || a.isDestroyed()) return;
+                    new android.app.AlertDialog.Builder(a)
+                            .setTitle("Найден профиль в Spotify")
+                            .setMessage("К этому аккаунту Spotify уже привязан профиль SpicyPlayer:\n"
+                                    + cloudName + " (" + formatId(cloudId) + ")\n"
+                                    + "Друзей: " + cloudFriends + " · Плейлистов: " + cloudPls + " · Лайков: " + cloudLiked
+                                    + "\n\nВосстановить его на этом устройстве?")
+                            .setPositiveButton("Восстановить", (d, w) -> new Thread(() -> {
+                                try {
+                                    final BackupManager.RestoreResult res = BackupManager.restoreFromJson(app, raw);
+                                    main.post(() -> {
+                                        fireToast("Восстановлен профиль: " + res.name);
+                                        if (!a.isFinishing() && !a.isDestroyed()) a.recreate();
+                                    });
+                                } catch (Throwable e) {
+                                    fireToast("Ошибка восстановления: " + e.getMessage());
+                                }
+                            }, "sp-cloud-restore").start())
+                            .setNegativeButton("Оставить текущий", (d, w) -> pushCloudBackupNow())
+                            .show();
+                });
+            } catch (Throwable e) {
+                Log.w(TAG, "cloud account handle: " + e);
+            }
+        }, "sp-cloud-pull").start();
     }
 
     public synchronized List<Friend> friends() { return new ArrayList<>(friends); }
@@ -606,6 +792,7 @@ public final class Social {
             publish(PREFIX + "u/" + r.id + "/in", json, false);
         } catch (Throwable ignored) {}
         fireToast("Теперь вы друзья: " + (r.name == null || r.name.isEmpty() ? formatId(r.id) : r.name));
+        scheduleCloudSync();
         fireChanged();
     }
 
@@ -631,6 +818,7 @@ public final class Social {
             mqtt.unsubscribe(PREFIX + "p/" + id);
             mqtt.unsubscribe(PREFIX + "prof/" + id);
         }
+        scheduleCloudSync();
         fireChanged();
     }
 
@@ -650,18 +838,21 @@ public final class Social {
     public void setShowPlaylists(boolean v) {
         sp.edit().putBoolean("priv_playlists", v).apply();
         publishProfile();
+        scheduleCloudSync();
         fireChanged();
     }
 
     public void setShowTaste(boolean v) {
         sp.edit().putBoolean("priv_taste", v).apply();
         publishProfile();
+        scheduleCloudSync();
         fireChanged();
     }
 
     public void setShowNowPlaying(boolean v) {
         sp.edit().putBoolean("priv_now", v).apply();
         lastPresenceKey = "";
+        scheduleCloudSync();
         fireChanged();
     }
 
@@ -1220,6 +1411,8 @@ public final class Social {
                 handleRoomState(code, payload);
             } else if (topic.equals(PREFIX + "pc/" + myId + "/status")) {
                 handlePcStatus(payload);
+            } else if (!cloudTopic.isEmpty() && topic.equals(cloudTopic)) {
+                handleCloudAccount(payload);
             }
         } catch (Throwable e) {
             Log.w(TAG, "social msg: " + e);
@@ -1451,7 +1644,10 @@ public final class Social {
                 save();
                 subscribePresence(from);
                 fireToast((fromName.isEmpty() ? formatId(from) : fromName) + " принял(а) заявку — теперь вы друзья");
-                if (added) fireChanged();
+                if (added) {
+                    scheduleCloudSync();
+                    fireChanged();
+                }
                 break;
             }
             case "decline": {

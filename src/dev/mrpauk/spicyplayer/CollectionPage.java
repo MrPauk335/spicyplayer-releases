@@ -349,28 +349,7 @@ final class CollectionPage {
             View row = UiKit.trackRow(a, t, String.valueOf(i + 1), showAlbum, a.pageBinders,
                     v -> a.playFromList(tracks, idx),
                     v -> {
-                        if (userPlaylistId != null) {
-                            String[] opts = { "Убрать из плейлиста", "Добавить в другой плейлист", Store.isLiked(a, t.id) ? "Убрать лайк" : "Мне нравится" };
-                            new android.app.AlertDialog.Builder(a)
-                                    .setTitle(t.title)
-                                    .setItems(opts, (d, w) -> {
-                                        if (w == 0) {
-                                            UserPlaylists.removeTrack(a, userPlaylistId, t.id);
-                                            tracks.remove(t);
-                                            if (a.social != null) a.social.publishProfile();
-                                            a.refreshHome();
-                                            refresh();
-                                        } else if (w == 1) {
-                                            a.openAddToPlaylistDialog(t);
-                                        } else {
-                                            a.toggleLikeTrack(t);
-                                        }
-                                    }).show();
-                            return true;
-                        }
-                        boolean nowLiked = a.toggleLikeTrack(t);
-                        a.toast(nowLiked ? "Добавлено в «Мне нравится»" : "Удалено из «Мне нравится»");
-                        if (KIND_LIKED.equals(kind) || KIND_LOCAL.equals(kind)) reload();
+                        a.openTrackActionsDialog(t, tracks, kind, userPlaylistId, this::refresh);
                         return true;
                     });
             listBox.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -706,6 +685,7 @@ final class CollectionPage {
         List<String> opts = new ArrayList<>();
         opts.add("Экспортировать список");
         opts.add("Скачать всё для оффлайна");
+        opts.add("Выборочно удалить треки…");
         if (userPlaylistId != null) opts.add("Удалить плейлист");
         new android.app.AlertDialog.Builder(a)
                 .setTitle(title)
@@ -716,7 +696,9 @@ final class CollectionPage {
                         if (!a.isOnline()) { a.toast("Нет интернета для загрузки"); return; }
                         int added = DeviceSync.get(a).downloadTracks(tracks);
                         a.toast(added > 0 ? ("Добавлено в загрузку: " + added) : "Все треки уже на устройстве");
-                    } else if (which == 2 && userPlaylistId != null) {
+                    } else if (which == 2) {
+                        a.openDeleteTracksDialog(title, tracks, kind, userPlaylistId, this::reload);
+                    } else if (which == 3 && userPlaylistId != null) {
                         UserPlaylists.delete(a, userPlaylistId);
                         if (a.social != null) a.social.publishProfile();
                         a.refreshHome();

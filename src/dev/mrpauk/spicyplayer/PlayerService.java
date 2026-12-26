@@ -5,7 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Icon;
@@ -125,6 +128,19 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     private AudioFocusRequest focusRequest;
     private boolean hasFocus = false;
     private boolean pausedByFocus = false;
+    private boolean noisyRegistered = false;
+
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                if (playing || preparing) {
+                    Log.i(TAG, "audio becoming noisy — pausing playback");
+                    pausedByFocus = false;
+                    setPlaying(false);
+                }
+            }
+        }
+    };
 
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
         switch (change) {
@@ -197,6 +213,14 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         } catch (Throwable ignored) {}
         session.setActive(true);
+        try {
+            IntentFilter f = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(noisyReceiver, f);
+            noisyRegistered = true;
+        } catch (Throwable e) {
+            Log.w(TAG, "noisyReceiver register: " + e);
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -252,6 +276,10 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         if (session != null) {
             try { session.setActive(false); session.release(); } catch (Throwable ignored) {}
             session = null;
+        }
+        if (noisyRegistered) {
+            try { unregisterReceiver(noisyReceiver); } catch (Throwable ignored) {}
+            noisyRegistered = false;
         }
         foregroundStarted = false;
         instance = null;

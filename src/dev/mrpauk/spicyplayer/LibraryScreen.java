@@ -94,6 +94,17 @@ final class LibraryScreen {
         al3.setMargins(0, 0, a.dp(8), 0);
         actions.addView(btnExp, al3);
 
+        TextView btnDel = UiKit.chip(a, "Удалить треки", false, 12.5f);
+        btnDel.setOnClickListener(v -> {
+            List<Track> src = mode == 0 ? Store.getRecent(a) : (mode == 1 ? Store.getLiked(a) : a.localTracks());
+            String ttl = mode == 0 ? "Недавние" : (mode == 1 ? "Мне нравится" : "На устройстве");
+            String kind = mode == 0 ? CollectionPage.KIND_RECENT : (mode == 1 ? CollectionPage.KIND_LIKED : CollectionPage.KIND_LOCAL);
+            a.openDeleteTracksDialog(ttl, src, kind, null, this::refresh);
+        });
+        LinearLayout.LayoutParams al4 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        al4.setMargins(0, 0, a.dp(8), 0);
+        actions.addView(btnDel, al4);
+
         autoDlBtn = UiKit.chip(a, "", false, 12.5f);
         autoDlBtn.setOnClickListener(v -> a.openAutoDownloadDialog(this::refresh));
         actions.addView(autoDlBtn);
@@ -193,13 +204,15 @@ final class LibraryScreen {
             listBox.addView(t);
             return;
         }
+        final String curKind = mode == 0 ? CollectionPage.KIND_RECENT
+                : (mode == 1 ? CollectionPage.KIND_LIKED : CollectionPage.KIND_LOCAL);
         for (int i = 0; i < list.size(); i++) {
             final int idx = i;
             final Track tr = list.get(i);
             listBox.addView(UiKit.trackRow(a, tr, null, true, a.libBinders,
                     v -> a.playFromList(list, idx),
                     v -> {
-                        a.openAddToPlaylistDialog(tr);
+                        a.openTrackActionsDialog(tr, list, curKind, null, this::refresh);
                         return true;
                     }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }

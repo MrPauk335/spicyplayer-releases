@@ -1,6 +1,9 @@
 package dev.mrpauk.spicyplayer;
 
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.graphics.Color;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -16,7 +19,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Полноэкранный профиль друга: аватарка, статус, «Сейчас слушает», вкусы, плейлисты и действия. */
+/** Полноэкранный профиль друга — визуально повторяет вкладку «Профиль» пользователя (FriendsScreen). */
 final class FriendProfilePage {
 
     private final MainActivity a;
@@ -24,6 +27,8 @@ final class FriendProfilePage {
     final String friendId;
     private final LinearLayout body;
     private String lastSig = "";
+    private final java.util.Map<String, String> dzAvatars = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<String> dzRequested = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
     FriendProfilePage(MainActivity a, String friendId) {
         this.a = a;
@@ -37,16 +42,16 @@ final class FriendProfilePage {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(UiKit.BG);
 
-        // Верхняя панель
+        // Верхняя панель — в том же стиле, что и «Профиль» пользователя
         LinearLayout top = new LinearLayout(a);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(4));
-        top.addView(UiKit.tapIcon(a, R.drawable.encore_icon_arrow_left, Color.WHITE, 24, v -> a.closeFriendProfile()));
-        TextView hdr = UiKit.tv(a, "Профиль друга", 18f, UiKit.TEXT, Fonts.titleBold());
+        top.setPadding(a.dp(8), a.dp(10), a.dp(10), a.dp(2));
+        top.addView(UiKit.tapIcon(a, R.drawable.encore_icon_arrow_left, UiKit.TEXT, 24, v -> a.closeFriendProfile()));
+        TextView hdr = UiKit.tv(a, "Профиль", 24f, UiKit.TEXT, Fonts.titleXBold());
         hdr.setPadding(a.dp(6), 0, 0, 0);
         top.addView(hdr, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        top.addView(UiKit.tapIcon(a, R.drawable.encore_icon_more_android, Color.WHITE, 22, v -> showMenu()));
+        top.addView(UiKit.tapIcon(a, R.drawable.encore_icon_more_android, UiKit.TEXT, 22, v -> showMenu()));
         page.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ScrollView sv = new ScrollView(a);
@@ -88,59 +93,64 @@ final class FriendProfilePage {
         final String dName = (f.name == null || f.name.isEmpty()) ? Social.formatId(f.id) : f.name;
         final Social s = Social.get(a);
 
-        // ---- Шапка профиля друга
-        LinearLayout hero = card();
-        LinearLayout head = new LinearLayout(a);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
+        // ---- Шапка профиля: один-в-один как у пользователя (аватар 68dp + кружочек + ник + ID + статы + ряд кнопок)
+        LinearLayout prof = card();
+        LinearLayout profHead = new LinearLayout(a);
+        profHead.setOrientation(LinearLayout.HORIZONTAL);
+        profHead.setGravity(Gravity.CENTER_VERTICAL);
 
         FrameLayout avWrap = new FrameLayout(a);
-        FriendsScreen.bindFriendAvatar(a, avWrap, dName, f, 76, UiKit.ELEV, true, online);
-        head.addView(avWrap, new LinearLayout.LayoutParams(a.dp(76), a.dp(76)));
+        FriendsScreen.bindFriendAvatar(a, avWrap, dName, f, 68, UiKit.ELEV, true, online);
+        profHead.addView(avWrap, new LinearLayout.LayoutParams(a.dp(68), a.dp(68)));
 
         LinearLayout info = new LinearLayout(a);
         info.setOrientation(LinearLayout.VERTICAL);
         info.setPadding(a.dp(14), 0, 0, 0);
-        TextView nameTv = UiKit.tv(a, dName, 23f, UiKit.TEXT, Fonts.titleXBold());
+
+        TextView nameTv = UiKit.tv(a, dName, 22f, UiKit.TEXT, Fonts.titleXBold());
         nameTv.setSingleLine(true);
         nameTv.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(nameTv);
 
-        TextView idTv = UiKit.tv(a, "ID: " + Social.formatId(f.id), 12.5f, UiKit.GREEN, Fonts.uiBold());
-        idTv.setPadding(0, a.dp(3), 0, 0);
+        TextView idTv = UiKit.tv(a, "ID: " + Social.formatId(f.id), 13f, UiKit.GREEN, Fonts.uiBold());
+        idTv.setPadding(0, a.dp(2), 0, 0);
+        idTv.setClickable(true);
+        idTv.setOnClickListener(v -> copyFriendId(f.id));
         info.addView(idTv);
 
-        String stText = online
+        int plCount = (fp != null && fp.showPlaylists) ? fp.playlists.size() : 0;
+        String stPart = online
                 ? ((p.room != null && !p.room.isEmpty()) ? "в сети · в группе" : "в сети")
                 : "не в сети";
-        TextView stTv = UiKit.tv(a, stText, 12.5f, online ? UiKit.TEXT : UiKit.SUB, Fonts.uiRegular());
-        stTv.setPadding(0, a.dp(3), 0, 0);
-        info.addView(stTv);
-        head.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        hero.addView(head);
+        String statsText = (fp != null && fp.showPlaylists)
+                ? (plCount + " " + UiKit.plural(plCount, "плейлист", "плейлиста", "плейлистов") + " · " + stPart)
+                : stPart;
+        TextView statsTv = UiKit.tv(a, statsText, 12.5f, online ? UiKit.TEXT : UiKit.SUB, Fonts.uiRegular());
+        statsTv.setPadding(0, a.dp(3), 0, 0);
+        info.addView(statsTv);
+        profHead.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        prof.addView(profHead);
 
-        FlowLayout acts = new FlowLayout(a, a.dp(8), a.dp(8));
-        acts.setPadding(0, a.dp(14), 0, 0);
-        acts.addView(btn("Пригласить слушать", UiKit.GREEN, UiKit.ACCENT_TEXT, () -> {
+        HorizontalScrollView actScroll = new HorizontalScrollView(a);
+        actScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout profRow = new LinearLayout(a);
+        profRow.setOrientation(LinearLayout.HORIZONTAL);
+        profRow.setPadding(0, a.dp(12), 0, 0);
+        profRow.addView(btn("Пригласить слушать", UiKit.GREEN, UiKit.ACCENT_TEXT, () -> {
             if (s.inviteToGroup(f.id)) a.toast("Приглашение отправлено: " + dName);
         }));
-        acts.addView(btn("Создать Blend", UiKit.WHITE12, UiKit.TEXT, () -> {
-            UserPlaylists.Playlist pl = s.buildBlend(f);
-            if (pl == null) { a.toast("Недостаточно треков для Blend"); return; }
-            a.refreshHome();
-            a.toast("Создан Blend · совпадение " + pl.blendMatchPct + "%");
-            a.openUserPlaylist(pl);
-        }));
-        acts.addView(btn("Трек", UiKit.WHITE12, UiKit.TEXT, () -> a.friends.pickTrackFor(f)));
-        acts.addView(btn("Плейлист", UiKit.WHITE12, UiKit.TEXT, () -> a.friends.pickPlaylistFor(f)));
-        hero.addView(acts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        body.addView(hero, cardLp());
+        addBtnWithGap(profRow, btn("Blend", UiKit.WHITE12, UiKit.TEXT, () -> createBlend(f)));
+        addBtnWithGap(profRow, btn("Трек", UiKit.WHITE12, UiKit.TEXT, () -> a.friends.pickTrackFor(f)));
+        addBtnWithGap(profRow, btn("Плейлист", UiKit.WHITE12, UiKit.TEXT, () -> a.friends.pickPlaylistFor(f)));
+        actScroll.addView(profRow);
+        prof.addView(actScroll);
+        body.addView(prof, cardLp());
 
-        // ---- Сейчас слушает
+        // ---- Сейчас слушает (компактная карточка в том же стиле)
         if (online && p.track != null && p.track.id != null && !p.track.id.isEmpty()) {
             final Track tr = p.track;
             LinearLayout nowCard = card();
-            nowCard.addView(sectionTitle(p.playing ? "СЕЙЧАС СЛУШАЕТ" : "НА ПАУЗЕ"));
+            nowCard.addView(sectionTitle(p.playing ? "Сейчас слушает" : "На паузе"));
             LinearLayout row = new LinearLayout(a);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -156,23 +166,22 @@ final class FriendProfilePage {
             art.setBackgroundColor(UiKit.ART_PLACEHOLDER);
             UiKit.round(a, art, Math.min(ThemeEngine.current().coverRadiusDp, 8f));
             ArtLoader.load(a, art, tr.art);
-            row.addView(art, new LinearLayout.LayoutParams(a.dp(52), a.dp(52)));
+            row.addView(art, new LinearLayout.LayoutParams(a.dp(48), a.dp(48)));
 
             LinearLayout col = new LinearLayout(a);
             col.setOrientation(LinearLayout.VERTICAL);
             col.setPadding(a.dp(12), 0, a.dp(8), 0);
-            TextView tt = UiKit.tv(a, tr.title, 15f, UiKit.GREEN, Fonts.uiBold());
+            TextView tt = UiKit.tv(a, tr.title, 15f, p.playing ? UiKit.GREEN : UiKit.TEXT, Fonts.uiBold());
             tt.setSingleLine(true);
             tt.setEllipsize(TextUtils.TruncateAt.END);
             col.addView(tt);
-            TextView ar = UiKit.tv(a, tr.artists, 13f, UiKit.SUB, Fonts.uiRegular());
+            TextView ar = UiKit.tv(a, tr.artists, 12.5f, UiKit.SUB, Fonts.uiRegular());
             ar.setSingleLine(true);
             ar.setEllipsize(TextUtils.TruncateAt.END);
             ar.setPadding(0, a.dp(2), 0, 0);
             col.addView(ar);
             row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            ImageView play = UiKit.icon(a, R.drawable.encore_icon_play, UiKit.GREEN, 22);
-            row.addView(play);
+            row.addView(UiKit.icon(a, R.drawable.encore_icon_play, UiKit.GREEN, 22));
             nowCard.addView(row);
             body.addView(nowCard, cardLp());
         }
@@ -185,46 +194,93 @@ final class FriendProfilePage {
             return;
         }
 
-        // ---- Вкусы друга
-        LinearLayout tasteCard = card();
-        tasteCard.addView(sectionTitle("ВКУСЫ"));
+        // ---- Вкусы: как у пользователя — вне карточки, горизонтальная карусель круглых аватарок 88dp
+        LinearLayout.LayoutParams thlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        thlp.setMargins(0, a.dp(16), 0, 0);
+        body.addView(UiKit.sectionHeader(a, "Вкусы", null, null), thlp);
         if (!fp.showTaste) {
-            TextView hid = UiKit.tv(a, "Скрыто настройками приватности", 13f, UiKit.SUB, Fonts.uiRegular());
-            hid.setPadding(0, a.dp(8), 0, 0);
-            tasteCard.addView(hid);
+            TextView hid = UiKit.tv(a, "Скрыто настройками приватности", 12.5f, UiKit.SUB, Fonts.uiRegular());
+            hid.setPadding(0, a.dp(6), 0, a.dp(2));
+            body.addView(hid);
         } else if (fp.topArtists.isEmpty()) {
-            TextView em = UiKit.tv(a, "Пока недостаточно прослушиваний", 13f, UiKit.SUB, Fonts.uiRegular());
-            em.setPadding(0, a.dp(8), 0, 0);
-            tasteCard.addView(em);
-        } else {
-            FlowLayout chips = new FlowLayout(a, a.dp(8), a.dp(8));
-            chips.setPadding(0, a.dp(10), 0, 0);
-            for (final String arName : fp.topArtists) {
-                TextView ch = UiKit.chip(a, arName, false, 13f);
-                ch.setOnClickListener(v -> a.openArtistPage(arName, "", new ArrayList<>()));
-                chips.addView(ch);
-            }
-            tasteCard.addView(chips, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
-        body.addView(tasteCard, cardLp());
-
-        // ---- Плейлисты друга
-        LinearLayout plCard = card();
-        plCard.addView(sectionTitle("ПЛЕЙЛИСТЫ"));
-        if (!fp.showPlaylists) {
-            TextView hid = UiKit.tv(a, "Скрыто настройками приватности", 13f, UiKit.SUB, Fonts.uiRegular());
-            hid.setPadding(0, a.dp(8), 0, 0);
-            plCard.addView(hid);
-        } else if (fp.playlists.isEmpty()) {
-            TextView em = UiKit.tv(a, "Публичных плейлистов пока нет", 13f, UiKit.SUB, Fonts.uiRegular());
-            em.setPadding(0, a.dp(8), 0, 0);
-            plCard.addView(em);
+            TextView em = UiKit.tv(a, "Пока недостаточно прослушиваний", 12.5f, UiKit.SUB, Fonts.uiRegular());
+            em.setPadding(0, a.dp(6), 0, a.dp(2));
+            body.addView(em);
         } else {
             HorizontalScrollView hsv = new HorizontalScrollView(a);
             hsv.setHorizontalScrollBarEnabled(false);
             LinearLayout row = new LinearLayout(a);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding(0, a.dp(10), 0, 0);
+            row.setPadding(0, a.dp(10), 0, a.dp(2));
+
+            for (final String arName : fp.topArtists) {
+                LinearLayout aCard = new LinearLayout(a);
+                aCard.setOrientation(LinearLayout.VERTICAL);
+                aCard.setGravity(Gravity.CENTER_HORIZONTAL);
+                aCard.setClickable(true);
+                aCard.setOnClickListener(v -> a.openArtistPage(arName, "", new ArrayList<>()));
+
+                SpotifyApi.ArtistOverview ov = ArtistPreloader.getCached(a, arName);
+                String avatarUrl = (ov != null && ov.avatar != null && !ov.avatar.isEmpty()) ? ov.avatar : "";
+                if (avatarUrl.isEmpty()) {
+                    String dz = dzAvatars.get(arName.toLowerCase());
+                    if (dz != null && !dz.isEmpty()) avatarUrl = dz;
+                    else fetchArtistAvatarAsync(arName);
+                }
+                if (!avatarUrl.isEmpty()) {
+                    ImageView iv = new ImageView(a);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    iv.setBackgroundColor(UiKit.ART_PLACEHOLDER);
+                    UiKit.round(a, iv, 44f);
+                    aCard.addView(iv, new LinearLayout.LayoutParams(a.dp(88), a.dp(88)));
+                    ArtLoader.load(a, iv, avatarUrl);
+                } else {
+                    int col = Social.AVATAR_COLORS[Math.abs(arName.hashCode()) % Social.AVATAR_COLORS.length];
+                    String ini = arName.trim().isEmpty() ? "?" : arName.trim().substring(0, 1).toUpperCase();
+                    TextView av = UiKit.tv(a, ini, 28f, Color.WHITE, Fonts.titleXBold());
+                    av.setGravity(Gravity.CENTER);
+                    av.setBackground(UiKit.circle(col));
+                    aCard.addView(av, new LinearLayout.LayoutParams(a.dp(88), a.dp(88)));
+                }
+
+                TextView nm = UiKit.tv(a, arName, 13f, UiKit.TEXT, Fonts.uiBold());
+                nm.setSingleLine(true);
+                nm.setEllipsize(TextUtils.TruncateAt.END);
+                nm.setGravity(Gravity.CENTER);
+                nm.setPadding(0, a.dp(7), 0, 0);
+                aCard.addView(nm, new LinearLayout.LayoutParams(a.dp(92), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                TextView sub = UiKit.tv(a, UiKit.artistSub(ov, true), 11.5f, UiKit.SUB, Fonts.uiRegular());
+                sub.setGravity(Gravity.CENTER);
+                sub.setPadding(0, a.dp(2), 0, 0);
+                aCard.addView(sub);
+
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(a.dp(96), ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.setMargins(0, 0, a.dp(12), 0);
+                row.addView(aCard, clp);
+            }
+            hsv.addView(row);
+            body.addView(hsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        // ---- Плейлисты: как у пользователя — вне карточки, горизонтальная карусель coverCard 132dp
+        LinearLayout.LayoutParams phlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        phlp.setMargins(0, a.dp(18), 0, 0);
+        body.addView(UiKit.sectionHeader(a, "Плейлисты", null, null), phlp);
+        if (!fp.showPlaylists) {
+            TextView hid = UiKit.tv(a, "Скрыто настройками приватности", 12.5f, UiKit.SUB, Fonts.uiRegular());
+            hid.setPadding(0, a.dp(6), 0, a.dp(4));
+            body.addView(hid);
+        } else if (fp.playlists.isEmpty()) {
+            TextView em = UiKit.tv(a, "Публичных плейлистов пока нет", 12.5f, UiKit.SUB, Fonts.uiRegular());
+            em.setPadding(0, a.dp(6), 0, a.dp(4));
+            body.addView(em);
+        } else {
+            HorizontalScrollView hsv = new HorizontalScrollView(a);
+            hsv.setHorizontalScrollBarEnabled(false);
+            LinearLayout row = new LinearLayout(a);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, a.dp(10), 0, a.dp(2));
             int w = 132;
             for (final UserPlaylists.Playlist pl : fp.playlists) {
                 String sub = pl.isBlend
@@ -238,9 +294,60 @@ final class FriendProfilePage {
                 row.addView(c, lp);
             }
             hsv.addView(row);
-            plCard.addView(hsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            body.addView(hsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        body.addView(plCard, cardLp());
+    }
+
+    private void fetchArtistAvatarAsync(final String arName) {
+        if (arName == null || arName.trim().isEmpty()) return;
+        final String key = arName.trim().toLowerCase();
+        if (!dzRequested.add(key)) return;
+        new Thread(() -> {
+            try {
+                // Сначала пробуем Spotify (если есть токен), затем Deezer (без токена)
+                String url = "";
+                String tok = a.authToken;
+                if (tok != null && !tok.isEmpty()) {
+                    try {
+                        SpotifyApi.Results r = SpotifyApi.search(arName, tok);
+                        if (r != null && r.artists != null) {
+                            for (SpotifyApi.Item ai : r.artists) {
+                                if (ai != null && ai.art != null && !ai.art.isEmpty()) {
+                                    url = ai.art;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (url.isEmpty()) {
+                    java.util.List<Track> found = Recs.searchDeezer(arName, 3);
+                    for (Track t : found) {
+                        if (t != null && t.art != null && !t.art.isEmpty()) { url = t.art; break; }
+                    }
+                }
+                if (!url.isEmpty()) {
+                    dzAvatars.put(key, url);
+                    a.runOnUiThread(() -> refresh(true));
+                }
+            } catch (Throwable ignored) {}
+        }, "sp-friend-art").start();
+    }
+
+    private void copyFriendId(String id) {
+        try {
+            ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("SpicyPlayer ID", Social.formatId(id)));
+            a.toast("ID скопирован");
+        } catch (Throwable ignored) {}
+    }
+
+    private void createBlend(Social.Friend f) {
+        UserPlaylists.Playlist pl = Social.get(a).buildBlend(f);
+        if (pl == null) { a.toast("Недостаточно треков для Blend"); return; }
+        a.refreshHome();
+        a.toast("Создан Blend · совпадение " + pl.blendMatchPct + "%");
+        a.openUserPlaylist(pl);
     }
 
     private void showMenu() {
@@ -250,17 +357,10 @@ final class FriendProfilePage {
         new AlertDialog.Builder(a)
                 .setTitle(f.name == null || f.name.isEmpty() ? Social.formatId(f.id) : f.name)
                 .setItems(opts, (d, w) -> {
-                    if (w == 0) {
-                        UserPlaylists.Playlist pl = Social.get(a).buildBlend(f);
-                        if (pl == null) { a.toast("Недостаточно треков для Blend"); return; }
-                        a.refreshHome();
-                        a.toast("Создан Blend · совпадение " + pl.blendMatchPct + "%");
-                        a.openUserPlaylist(pl);
-                    } else if (w == 1) {
-                        a.friends.pickTrackFor(f);
-                    } else if (w == 2) {
-                        a.friends.pickPlaylistFor(f);
-                    } else {
+                    if (w == 0) createBlend(f);
+                    else if (w == 1) a.friends.pickTrackFor(f);
+                    else if (w == 2) a.friends.pickPlaylistFor(f);
+                    else {
                         Social.get(a).removeFriend(f.id);
                         a.toast("Удалён из друзей");
                         a.closeFriendProfile();
@@ -284,9 +384,15 @@ final class FriendProfilePage {
     }
 
     private TextView sectionTitle(String s) {
-        TextView t = UiKit.tv(a, s, 11.5f, UiKit.SUB, Fonts.uiBold());
-        t.setLetterSpacing(0.08f);
+        TextView t = UiKit.tv(a, s, 12f, UiKit.SUB, Fonts.uiBold());
+        t.setLetterSpacing(0.06f);
         return t;
+    }
+
+    private void addBtnWithGap(LinearLayout row, View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(a.dp(8), 0, 0, 0);
+        row.addView(v, lp);
     }
 
     private TextView btn(String label, int bg, int fg, Runnable r) {

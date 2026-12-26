@@ -137,6 +137,14 @@ final class SpotifySyncScreen {
         if (stale && !loading) startSync(false);
     }
 
+    void onTokenReady() {
+        if (loading) return;
+        if (errorText.contains("Нет токена") || snap == null || snap.isEmpty()
+                || System.currentTimeMillis() - snap.updatedMs > 30 * 60_000L) {
+            startSync(false);
+        }
+    }
+
     void startSync(final boolean manual) {
         if (loading) return;
         if (!a.isOnline()) {
@@ -176,13 +184,11 @@ final class SpotifySyncScreen {
                 if (res != null) {
                     snap = res;
                     errorText = "";
-                    // лайкнутые в Spotify треки сразу отдаём на докачку полных версий
-                    SpotifySync.addSavedTracks(a.getApplicationContext(), res.liked);
+                    a.refreshAfterSpotifySync(res);
                 } else {
                     errorText = e == null ? "Не удалось синхронизировать" : e;
                 }
                 render();
-                if (res != null) a.refreshHome();
                 if (exp) a.onTokenExpired();
                 else if (manual && res != null) a.toast("Spotify синхронизирован");
             });

@@ -75,6 +75,8 @@ public class MainActivity extends Activity {
     volatile String authToken = "";
     /** Токен веб-плеера (open.spotify.com/api/token) — для Spotify color-lyrics. */
     volatile String webToken = "";
+    private SpotifySync.Entity pendingSpotifyPlaylist = null;
+    private boolean autoSyncRunning = false;
     private boolean loginMode = false;
     private long lastAuthReloadMs = 0;
 
@@ -208,6 +210,7 @@ public class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(UiKit.BG);
         initialSettingsTab = savedInstanceState != null ? savedInstanceState.getInt("settings_tab", 0) : 0;
+        restoreCachedAuthToken();
 
         authWeb = buildAuthWeb();
         loginOverlay = buildLoginOverlay(authWeb);
@@ -494,7 +497,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (saved) {
                         toast("Аватарка обновлена");
-                        if (social != null) social.publishProfile();
+                        if (social != null) { social.publishProfile(); social.scheduleCloudSync(); }
                         if (friends != null) friends.refresh();
                     } else {
                         toast("Не удалось загрузить фото");
@@ -793,6 +796,7 @@ public class MainActivity extends Activity {
             authToken = auth;
             if (changed) {
                 Log.i(TAG, "token captured (" + auth.length() + " chars)");
+                cacheAuthToken(auth);
                 exportToken(auth);
                 runOnUiThread(MainActivity.this::onTokenReady);
             }
@@ -828,13 +832,21 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {}
         }
 
-        /** Токен веб-плеера из open.spotify.com/api/token — им берём текст из Spotify color-lyrics. */
+        /** Токен веб-плеера из open.spotify.com/api/token — им берём текст из Spotify color-lyrics и (при отсутствии) pathfinder. */
         @JavascriptInterface
         public void onWebToken(String t) {
             if (t == null || t.length() < 20) return;
             if (!t.equals(webToken)) {
                 webToken = t;
                 Log.i(TAG, "web token captured (" + t.length() + " chars)");
+            }
+            if (authToken == null || authToken.isEmpty()) {
+                String bearer = t.startsWith("Bearer ") ? t : ("Bearer " + t);
+                authToken = bearer;
+                cacheAuthToken(bearer);
+                exportToken(bearer);
+                Log.i(TAG, "web token promoted to authToken");
+                runOnUiThread(MainActivity.this::onTokenReady);
             }
         }
     }
@@ -854,6 +866,26 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    private void cacheAuthToken(String auth) {
+        try {
+            getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE).edit()
+                    .putString("token", auth == null ? "" : auth)
+                    .putLong("at", System.currentTimeMillis())
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void restoreCachedAuthToken() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE);
+            String t = sp.getString("token", "");
+            long at = sp.getLong("at", 0);
+            if (!t.isEmpty() && System.currentTimeMillis() - at < 45 * 60_000L) {
+                authToken = t;
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void onTokenReady() {
         if (loginMode) {
             hideLogin();
@@ -861,6 +893,47 @@ public class MainActivity extends Activity {
         }
         if (home != null) home.refresh();
         if (search != null) search.onTokenReady();
+        if (sync != null) sync.onTokenReady();
+        // Если пользователь открывал плейлист/микс и его кинуло на вход — сразу открываем его!
+        final SpotifySync.Entity pending = pendingSpotifyPlaylist;
+        if (pending != null) {
+            pendingSpotifyPlaylist = null;
+            ui.post(() -> openSpotifyPlaylist(pending));
+        }
+        // Сразу узнаём Spotify userId для привязки/автовосстановления аккаунта + обновляем кэш если пустой/устарел
+        final String tok = authToken;
+        if (tok != null && !tok.isEmpty() && !autoSyncRunning) {
+            autoSyncRunning = true;
+            new Thread(() -> {
+                try {
+                    SpotifySync.Snapshot cached = SpotifySync.readCache(getApplicationContext());
+                    boolean needSync = cached == null || cached.isEmpty()
+                            || (cached.liked.isEmpty() && SpotifySync.savedTracks(getApplicationContext()).isEmpty())
+                            || System.currentTimeMillis() - cached.updatedMs > 30 * 60_000L;
+                    if (needSync) {
+                        SpotifySync.Snapshot snap = SpotifySync.sync(getApplicationContext(), tok);
+                        if (snap.isEmpty()) {
+                            // Иногда первый запрос на свежей сессии Spotify отдаёт пусто — повторяем 1 раз
+                            try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                            snap = SpotifySync.sync(getApplicationContext(), tok);
+                        }
+                        final SpotifySync.Snapshot fSnap = snap;
+                        runOnUiThread(() -> refreshAfterSpotifySync(fSnap));
+                    } else if (!Social.get(getApplicationContext()).isSpotifyLinked()) {
+                        String[] me = SpotifySync.fetchMe(tok);
+                        if (me[0] != null && !me[0].isEmpty()) {
+                            Social.get(getApplicationContext()).linkSpotifyAccount(me[0], me[1]);
+                        }
+                    }
+                } catch (SpotifyApi.AuthException ae) {
+                    runOnUiThread(this::onTokenExpired);
+                } catch (Throwable e) {
+                    Log.w(TAG, "auto-sync on token: " + e);
+                } finally {
+                    autoSyncRunning = false;
+                }
+            }, "sp-token-init").start();
+        }
         // Фоновая предзагрузка полных профилей и фото любимых артистов (чтобы открывались мгновенно)
         ArtistPreloader.prefetchTopArtists(this, authToken, () -> runOnUiThread(() -> {
             if (friends != null) friends.refresh();
@@ -889,6 +962,7 @@ public class MainActivity extends Activity {
 
     void onTokenExpired() {
         authToken = "";
+        cacheAuthToken("");
         try { SpicyConnect.get(this).stop(); } catch (Throwable ignored) {}
         if (isOnline()) {
             try { authWeb.loadUrl(START_URL); } catch (Throwable ignored) {}
@@ -1670,6 +1744,276 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    /** Единое обновление всех экранов и лайков после синхронизации Spotify. */
+    void refreshAfterSpotifySync(SpotifySync.Snapshot snap) {
+        if (snap == null) return;
+        SpotifySync.addSavedTracks(getApplicationContext(), snap.liked);
+        if (snap.userId != null && !snap.userId.isEmpty()) {
+            Store.seedLikedFromSpotifyOnce(getApplicationContext(), snap.userId, snap.liked);
+            if (social != null) social.linkSpotifyAccount(snap.userId, snap.userName);
+        }
+        refreshHome();
+        if (library != null) library.refresh();
+        if (friends != null) friends.refresh();
+        if (sync != null && sync.view.getVisibility() == View.VISIBLE) sync.refresh();
+        ui.postDelayed(this::checkDownloadPromptOnStart, 800);
+    }
+
+    /** Меню действий для одного трека (плейлист, лайк, удаление с устройства, выборочное удаление нескольких). */
+    void openTrackActionsDialog(final Track t, final List<Track> sourceList, final String contextKind,
+                                final String userPlaylistId, final Runnable onChanged) {
+        if (t == null) return;
+        final List<String> labels = new ArrayList<>();
+        final List<Runnable> actions = new ArrayList<>();
+
+        labels.add("Добавить в плейлист");
+        actions.add(() -> openAddToPlaylistDialog(t));
+
+        boolean liked = Store.isLiked(this, t.id);
+        labels.add(liked ? "Убрать из «Мне нравится»" : "Добавить в «Мне нравится»");
+        actions.add(() -> {
+            boolean now = toggleLikeTrack(t);
+            toast(now ? "Добавлено в «Мне нравится»" : "Удалено из «Мне нравится»");
+            if (onChanged != null) onChanged.run();
+        });
+
+        if (t.artists != null && !t.artists.isEmpty()) {
+            labels.add("Перейти к исполнителю");
+            actions.add(() -> openArtistForTrack(t));
+        }
+
+        if (userPlaylistId != null && !userPlaylistId.isEmpty()) {
+            labels.add("Убрать из этого плейлиста");
+            actions.add(() -> {
+                UserPlaylists.removeTrack(this, userPlaylistId, t.id);
+                if (sourceList != null) sourceList.remove(t);
+                if (social != null) social.publishProfile();
+                refreshHome();
+                if (library != null) library.refresh();
+                toast("Трек убран из плейлиста");
+                if (onChanged != null) onChanged.run();
+            });
+        }
+
+        if (CollectionPage.KIND_RECENT.equals(contextKind)) {
+            labels.add("Убрать из недавних");
+            actions.add(() -> {
+                Store.removeRecent(this, t.id);
+                if (sourceList != null) sourceList.remove(t);
+                refreshHome();
+                if (library != null) library.refresh();
+                toast("Убрано из недавних");
+                if (onChanged != null) onChanged.run();
+            });
+        }
+
+        long fSize = LocalLibrary.fileSize(this, t.id);
+        if (fSize > 0) {
+            String mb = String.format(java.util.Locale.US, "%.1f МБ", fSize / 1048576.0);
+            labels.add("Удалить с устройства (" + mb + ")");
+            actions.add(() -> {
+                LocalLibrary.delete(this, t.id);
+                DeviceSync.get(this).markDeleted(t.id);
+                if (CollectionPage.KIND_LOCAL.equals(contextKind)) {
+                    SpotifySync.removeSavedTrack(this, t.id);
+                    if (sourceList != null) sourceList.remove(t);
+                }
+                refreshHome();
+                if (library != null) library.refresh();
+                toast("Удалено с устройства: " + t.title);
+                if (onChanged != null) onChanged.run();
+            });
+        } else if (isOnline()) {
+            labels.add("Скачать для оффлайна");
+            actions.add(() -> {
+                DeviceSync.get(this).downloadTrack(t);
+                toast("Добавлено в загрузку: " + t.title);
+            });
+        }
+
+        if (sourceList != null && sourceList.size() > 1) {
+            labels.add("Выбрать и удалить несколько…");
+            actions.add(() -> openDeleteTracksDialog("Удалить треки", sourceList, contextKind, userPlaylistId, onChanged));
+        }
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(t.title + (t.artists == null || t.artists.isEmpty() ? "" : " — " + t.artists))
+                .setItems(labels.toArray(new String[0]), (d, which) -> actions.get(which).run())
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    /** Выборочное удаление нескольких треков (с устройства / из плейлиста / из лайков / из недавних). */
+    void openDeleteTracksDialog(final String title, final List<Track> src, final String contextKind,
+                                final String userPlaylistId, final Runnable onChanged) {
+        if (src == null || src.isEmpty()) {
+            toast("Нет треков для удаления");
+            return;
+        }
+        final List<Track> items = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Track t : src) {
+            if (t == null || t.id == null || t.id.isEmpty() || !seen.add(t.id)) continue;
+            items.add(t);
+        }
+        if (items.isEmpty()) { toast("Нет треков для удаления"); return; }
+
+        final boolean[] checked = new boolean[items.size()];
+        final android.widget.CheckBox[] boxes = new android.widget.CheckBox[items.size()];
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(UiKit.ELEV);
+        wrap.setPadding(dp(18), dp(16), dp(18), dp(14));
+
+        TextView head = UiKit.tv(this, title, 18f, UiKit.TEXT, Fonts.titleBold());
+        head.setSingleLine(true);
+        head.setEllipsize(TextUtils.TruncateAt.END);
+        wrap.addView(head);
+        TextView hint = UiKit.tv(this, "Отметь треки для удаления", 12.5f, UiKit.SUB, Fonts.uiRegular());
+        hint.setPadding(0, dp(2), 0, dp(10));
+        wrap.addView(hint);
+
+        final android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        LinearLayout listLayout = new LinearLayout(this);
+        listLayout.setOrientation(LinearLayout.VERTICAL);
+
+        final TextView delBtn = UiKit.tv(this, "Удалить (0)", 13f, UiKit.ACCENT_TEXT, Fonts.uiBold());
+        delBtn.setBackground(UiKit.gd(this, UiKit.WHITE12, 18f));
+        delBtn.setTextColor(UiKit.SUB);
+        delBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        delBtn.setSingleLine(true);
+
+        final TextView allBtn = UiKit.tv(this, "Все", 13f, UiKit.TEXT, Fonts.uiBold());
+        allBtn.setBackground(UiKit.gd(this, UiKit.WHITE12, 18f));
+        allBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        allBtn.setSingleLine(true);
+
+        final Runnable updateCount = () -> {
+            int sel = 0;
+            for (boolean b : checked) if (b) sel++;
+            delBtn.setText("Удалить (" + sel + ")");
+            delBtn.setBackground(UiKit.gd(this, sel > 0 ? UiKit.GREEN : UiKit.WHITE12, 18f));
+            delBtn.setTextColor(sel > 0 ? UiKit.ACCENT_TEXT : UiKit.SUB);
+            allBtn.setText(sel == checked.length && checked.length > 0 ? "Снять" : "Все");
+        };
+
+        for (int i = 0; i < items.size(); i++) {
+            final int idx = i;
+            Track t = items.get(i);
+            long sz = LocalLibrary.fileSize(this, t.id);
+            String szTxt = sz > 0 ? String.format(java.util.Locale.US, " · %.1f МБ", sz / 1048576.0) : "";
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(6), 0, dp(6));
+            row.setClickable(true);
+
+            android.widget.CheckBox cb = new android.widget.CheckBox(this);
+            cb.setButtonTintList(android.content.res.ColorStateList.valueOf(UiKit.GREEN));
+            cb.setClickable(false);
+            boxes[i] = cb;
+            row.addView(cb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setPadding(dp(8), 0, 0, 0);
+            TextView tv1 = UiKit.tv(this, t.title, 14f, UiKit.TEXT, Fonts.uiBold());
+            tv1.setSingleLine(true);
+            tv1.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(tv1);
+            String sub = (t.artists == null ? "" : t.artists) + szTxt;
+            TextView tv2 = UiKit.tv(this, sub, 11.5f, UiKit.SUB, Fonts.uiRegular());
+            tv2.setSingleLine(true);
+            tv2.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(tv2);
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            row.setOnClickListener(v -> {
+                checked[idx] = !checked[idx];
+                cb.setChecked(checked[idx]);
+                updateCount.run();
+            });
+            listLayout.addView(row);
+        }
+        sv.addView(listLayout);
+        int maxH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.48f);
+        wrap.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH));
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(0, dp(12), 0, 0);
+
+        final TextView cancelBtn = UiKit.tv(this, "Отмена", 13f, UiKit.SUB, Fonts.uiBold());
+        cancelBtn.setPadding(dp(10), dp(8), dp(12), dp(8));
+        cancelBtn.setSingleLine(true);
+
+        bar.addView(allBtn);
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        bar.addView(cancelBtn);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.setMargins(dp(4), 0, 0, 0);
+        bar.addView(delBtn, dlp);
+        wrap.addView(bar);
+
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setView(wrap).create();
+        allBtn.setOnClickListener(v -> {
+            boolean anyUnchecked = false;
+            for (boolean b : checked) if (!b) { anyUnchecked = true; break; }
+            for (int i = 0; i < checked.length; i++) {
+                checked[i] = anyUnchecked;
+                if (boxes[i] != null) boxes[i].setChecked(anyUnchecked);
+            }
+            updateCount.run();
+        });
+        cancelBtn.setOnClickListener(v -> dlg.dismiss());
+        delBtn.setOnClickListener(v -> {
+            int deleted = 0;
+            long freed = 0;
+            for (int i = 0; i < items.size(); i++) {
+                if (!checked[i]) continue;
+                Track t = items.get(i);
+                long sz = LocalLibrary.fileSize(this, t.id);
+                if (userPlaylistId != null && !userPlaylistId.isEmpty()) {
+                    UserPlaylists.removeTrack(this, userPlaylistId, t.id);
+                    src.remove(t);
+                } else if (CollectionPage.KIND_LIKED.equals(contextKind)) {
+                    Store.removeLiked(this, t.id);
+                    src.remove(t);
+                } else if (CollectionPage.KIND_RECENT.equals(contextKind)) {
+                    Store.removeRecent(this, t.id);
+                    src.remove(t);
+                }
+                if (sz > 0 && LocalLibrary.delete(this, t.id)) {
+                    freed += sz;
+                    DeviceSync.get(this).markDeleted(t.id);
+                    if (CollectionPage.KIND_LOCAL.equals(contextKind)) {
+                        SpotifySync.removeSavedTrack(this, t.id);
+                        src.remove(t);
+                    }
+                }
+                deleted++;
+            }
+            if (deleted == 0) {
+                toast("Ничего не выбрано");
+                return;
+            }
+            dlg.dismiss();
+            if (userPlaylistId != null && social != null) social.publishProfile();
+            refreshHome();
+            if (library != null) library.refresh();
+            if (onChanged != null) onChanged.run();
+            String mb = freed > 0 ? String.format(java.util.Locale.US, " · освобождено %.1f МБ", freed / 1048576.0) : "";
+            toast("Удалено: " + deleted + " " + UiKit.tracksWord(deleted) + mb);
+        });
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(UiKit.gd(this, UiKit.ELEV, 18f));
+        }
+    }
+
     /** Диалог добавления трека в любой свой плейлист. */
     void openAddToPlaylistDialog(final Track t) {
         if (t == null) { toast("Сначала включи трек"); return; }
@@ -1939,7 +2283,8 @@ public class MainActivity extends Activity {
         if (token == null || token.isEmpty()) {
             if (!isOnline()) toast("Нет интернета — плейлист Spotify недоступен оффлайн");
             else {
-                toast("Нет токена Spotify");
+                pendingSpotifyPlaylist = e;
+                toast("Подключаемся к Spotify — плейлист откроется сам");
                 showLogin();
             }
             return;

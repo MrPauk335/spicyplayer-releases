@@ -96,6 +96,7 @@ public final class UserPlaylists {
         JSONArray a = new JSONArray();
         for (Playlist p : list) a.put(p.toJson());
         sp(c).edit().putString(KEY_LIST, a.toString()).apply();
+        try { Social.get(c).scheduleCloudSync(); } catch (Throwable ignored) {}
     }
 
     public static synchronized Playlist getById(Context c, String id) {

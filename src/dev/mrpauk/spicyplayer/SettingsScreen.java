@@ -448,14 +448,38 @@ final class SettingsScreen {
         cUpd.addView(ru);
         body.addView(cUpd, cardLp());
 
-        // Перенос профиля на другое устройство (бэкап)
+        // Привязка к Spotify и перенос профиля на другое устройство (бэкап)
         LinearLayout cBak = card();
-        cBak.addView(sectionTitle("ПЕРЕНОС ПРОФИЛЯ (БЭКАП)"));
-        TextView bInfo = UiKit.tv(a, "Сохраняет твой ID, друзей, аватарку, лайки, недавние и все плейлисты в один JSON-файл. Кинь его себе в Telegram/Drive — на новом телефоне всё восстановится за секунду.", 12.5f, UiKit.SUB, Fonts.uiRegular());
+        cBak.addView(sectionTitle("ПРОФИЛЬ И БЭКАП (ПРИВЯЗКА К SPOTIFY)"));
+        Social soc = Social.get(a);
+        String spStatus;
+        if (soc.isSpotifyLinked()) {
+            String spName = soc.linkedSpotifyName().isEmpty() ? soc.linkedSpotifyId() : soc.linkedSpotifyName();
+            long ms = soc.lastCloudSyncMs();
+            String when = ms <= 0 ? "ожидает сохранения"
+                    : ((System.currentTimeMillis() - ms) < 60_000L ? "только что"
+                    : (((System.currentTimeMillis() - ms) / 60_000L) + " мин назад"));
+            spStatus = "Привязан к Spotify: " + spName + "\nОблачный бэкап (зашифрован AES-256): " + when
+                    + ".\nПри переустановке войди в Spotify — друзья, плейлисты и лайки восстановятся сами.";
+        } else {
+            spStatus = "Пока не привязан к Spotify. Войди в Spotify ниже — профиль, друзья, плейлисты и лайки привяжутся автоматически и восстановятся при переустановке.";
+        }
+        TextView bInfo = UiKit.tv(a, spStatus, 12.5f, UiKit.SUB, Fonts.uiRegular());
         bInfo.setPadding(0, a.dp(6), 0, a.dp(10));
         cBak.addView(bInfo);
         FlowLayout rb = new FlowLayout(a, a.dp(8), a.dp(8));
-        rb.addView(pillBtn("Сохранить бэкап", UiKit.GREEN, UiKit.ACCENT_TEXT, a::exportBackup));
+        if (soc.isSpotifyLinked()) {
+            rb.addView(pillBtn("Сохранить в облако", UiKit.GREEN, UiKit.ACCENT_TEXT, () -> {
+                soc.syncCloudNow();
+                refresh();
+            }));
+            rb.addView(pillBtn("Отвязать", UiKit.WHITE12, UiKit.TEXT, () -> {
+                soc.unlinkSpotifyAccount();
+                a.toast("Spotify отвязан от облачного бэкапа");
+                refresh();
+            }));
+        }
+        rb.addView(pillBtn("Сохранить .json", UiKit.WHITE12, UiKit.TEXT, a::exportBackup));
         rb.addView(pillBtn("Восстановить из файла", UiKit.WHITE12, UiKit.TEXT, a::pickBackupFile));
         cBak.addView(rb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         body.addView(cBak, cardLp());

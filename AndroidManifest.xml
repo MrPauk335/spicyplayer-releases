@@ -58,6 +58,9 @@
             android:authorities="dev.mrpauk.spicyplayer.apkprovider"
             android:exported="false"
             android:grantUriPermissions="true"/>
+        <receiver
+            android:name=".InstallReceiver"
+            android:exported="false"/>
         <activity
             android:name=".RemoteProbeActivity"
             android:exported="false"

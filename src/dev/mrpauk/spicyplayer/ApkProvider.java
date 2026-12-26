@@ -34,6 +34,10 @@ public final class ApkProvider extends ContentProvider {
         if (!FILE_NAME.equals(seg) && !BackupManager.FILE_NAME.equals(seg)) {
             throw new FileNotFoundException("forbidden path");
         }
+        if (FILE_NAME.equals(seg)) {
+            File cf = new File(getContext().getCacheDir(), seg);
+            if (cf.exists() && cf.isFile()) return cf;
+        }
         File f = new File(LocalLibrary.baseDir(getContext()), seg);
         if (!f.exists() || !f.isFile()) throw new FileNotFoundException(seg + " not found");
         return f;

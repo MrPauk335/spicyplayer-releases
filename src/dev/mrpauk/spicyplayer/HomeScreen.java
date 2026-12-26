@@ -154,9 +154,12 @@ final class HomeScreen {
         playlists = (snap == null || snap.playlists.isEmpty()) ? new ArrayList<>() : snap.playlists;
         final List<Track> recent = Store.getRecent(a);
         final List<Track> liked = Store.getLiked(a);
-        final List<Track> all = mergeUnique(recent, liked);
+        final List<Track> spTracks = SpotifySync.savedTracks(a);
+        final List<Track> all = mergeUnique(recent, liked, spTracks);
+        final List<SpotifySync.Entity> spAlbums = extractAlbumsFromSnapshot(snap);
 
-        boolean welcome = recent.isEmpty() && liked.isEmpty();
+        boolean welcome = recent.isEmpty() && liked.isEmpty() && spTracks.isEmpty()
+                && playlists.isEmpty() && spAlbums.isEmpty();
         if (welcome) {
             bodyBox.addView(welcomeCard());
             if (filter == 0 || filter == 2) addPlaylists();
@@ -174,7 +177,10 @@ final class HomeScreen {
         }
         if (filter == 0 || filter == 1) {
             if (th.hasHomeModule("forYou")) addForYou(all);
-            if (th.hasHomeModule("albums")) addAlbums(all);
+            if (th.hasHomeModule("albums")) addAlbums(all, spAlbums);
+        }
+        if (filter == 2 && th.hasHomeModule("albums")) {
+            addAlbums(all, spAlbums);
         }
         if (filter == 3) {
             addArtists();
@@ -636,18 +642,33 @@ final class HomeScreen {
 
     // ---- «Альбомы с треками, которые тебе нравятся»
 
-    private void addAlbums(List<Track> all) {
+    private static List<SpotifySync.Entity> extractAlbumsFromSnapshot(SpotifySync.Snapshot snap) {
+        List<SpotifySync.Entity> out = new ArrayList<>();
+        if (snap == null || snap.sections == null) return out;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (SpotifySync.Section sec : snap.sections) {
+            if (sec == null || sec.items == null) continue;
+            for (SpotifySync.Entity e : sec.items) {
+                if (e == null || !e.isAlbum() || e.name == null || e.name.isEmpty()) continue;
+                String k = (e.uri != null && !e.uri.isEmpty()) ? e.uri : e.name.toLowerCase(java.util.Locale.ROOT);
+                if (seen.add(k)) out.add(e);
+            }
+        }
+        return out;
+    }
+
+    private void addAlbums(List<Track> all, List<SpotifySync.Entity> spAlbums) {
         final Map<String, List<Track>> albums = new LinkedHashMap<>();
         for (Track t : all) {
-            if (t.album == null || t.album.isEmpty()) continue;
+            if (t == null || t.album == null || t.album.isEmpty()) continue;
             String aKey = albumGroupKey(t);
             if (!albums.containsKey(aKey)) albums.put(aKey, new ArrayList<>());
             albums.get(aKey).add(t);
         }
-        if (albums.isEmpty()) return;
+        if (albums.isEmpty() && (spAlbums == null || spAlbums.isEmpty())) return;
         LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         shlp.setMargins(0, a.dp(24), 0, 0);
-        bodyBox.addView(UiKit.sectionHeader(a, "Альбомы с треками, которые тебе нравятся", null, null), shlp);
+        bodyBox.addView(UiKit.sectionHeader(a, "Альбомы", null, null), shlp);
 
         HorizontalScrollView hsv = new HorizontalScrollView(a);
         hsv.setHorizontalScrollBarEnabled(false);
@@ -655,18 +676,40 @@ final class HomeScreen {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, a.dp(12), 0, 0);
         int w = 142, cnt = 0;
+        java.util.Set<String> shownUris = new java.util.HashSet<>();
+        java.util.Set<String> shownNames = new java.util.HashSet<>();
         for (final String aKey : albums.keySet()) {
-            if (cnt >= 10) break;
+            if (cnt >= 14) break;
             final List<Track> at = albums.get(aKey);
             final String alb = at.get(0).album;
             final String artist = at.get(0).artistMain();
             final String art = at.get(0).art;
             final String albUri = firstAlbumUri(at);
+            if (!albUri.isEmpty()) shownUris.add(albUri);
+            shownNames.add(alb.trim().toLowerCase(java.util.Locale.ROOT));
             View card = UiKit.coverCard(a, art, alb, artist, w, v -> a.openAlbumPage(alb, artist, art, at, albUri));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(a.dp(w), ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, a.dp(12), 0);
             row.addView(card, lp);
             cnt++;
+        }
+        if (spAlbums != null) {
+            for (final SpotifySync.Entity e : spAlbums) {
+                if (cnt >= 18) break;
+                if (e.uri != null && !e.uri.isEmpty() && shownUris.contains(e.uri)) continue;
+                if (shownNames.contains(e.name.trim().toLowerCase(java.util.Locale.ROOT))) continue;
+                shownNames.add(e.name.trim().toLowerCase(java.util.Locale.ROOT));
+                String sub = e.subtitle == null ? "Альбом" : e.subtitle;
+                int dot = sub.indexOf("· ");
+                if (dot >= 0) sub = sub.substring(dot + 2);
+                final String artist = sub;
+                View card = UiKit.coverCard(a, e.art, e.name, artist, w,
+                        v -> a.openAlbumPage(e.name, artist, e.art, null, e.uri));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(a.dp(w), ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(0, 0, a.dp(12), 0);
+                row.addView(card, lp);
+                cnt++;
+            }
         }
         hsv.addView(row);
         bodyBox.addView(hsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -728,10 +771,11 @@ final class HomeScreen {
         return "";
     }
 
-    private static List<Track> mergeUnique(List<Track> a1, List<Track> a2) {
+    @SafeVarargs
+    private static List<Track> mergeUnique(List<Track>... lists) {
         List<Track> out = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
-        for (List<Track> src : java.util.Arrays.asList(a1, a2)) {
+        for (List<Track> src : lists) {
             if (src == null) continue;
             for (Track t : src) {
                 if (t == null || t.id == null || t.id.isEmpty() || seen.contains(t.id)) continue;
