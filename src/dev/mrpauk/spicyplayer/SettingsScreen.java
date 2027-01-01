@@ -371,14 +371,22 @@ final class SettingsScreen {
         c1.addView(sectionTitle("ВОСПРОИЗВЕДЕНИЕ И ОФФЛАЙН"));
         DeviceSync ds = DeviceSync.get(a);
         boolean auto = ds.isAutoDownloadEnabled();
+        boolean econ = ds.isEconomyQuality();
+        DeviceSync.StorageStats st = ds.storageStats();
         int libLocal = a.localTracks().size();
         int diskLocal = LocalLibrary.count(a);
-        long mb = dirSizeMb(LocalLibrary.dir(a));
-        int lim = ds.getMaxMb();
+        long mb = st.usedMb();
+        int lim = st.maxMb;
         String countText = libLocal + " " + UiKit.tracksWord(libLocal);
-        if (diskLocal > libLocal) countText += " (+" + (diskLocal - libLocal) + " в кэше)";
+        if (diskLocal > libLocal) countText += " (+" + (diskLocal - libLocal) + " временных)";
         boolean askDl = ds.isAskBeforeDownload();
-        TextView info = UiKit.tv(a, "На устройстве: " + countText + " (" + mb + " МБ · лимит " + lim + " МБ).\nИсточник автоскачки: " + ds.scopeLabel() + ".\nТреки не из плейлистов/рекомендаций не скачиваются автоматически.", 12.5f, UiKit.SUB, Fonts.uiRegular());
+        String limText = lim == 0 ? "без лимита" : (lim + " МБ");
+        String note = "Сохранено: " + countText + " · " + mb + " МБ (лимит " + limText + ").\n"
+                + "Защищено: " + st.protectedMb() + " МБ (лайки, недавние, ручные) · кэш: " + st.evictableMb() + " МБ.\n"
+                + (lim > 0 && st.protectedMb() >= lim
+                ? "Лимит полностью занят защищёнными треками — автоскачка на паузе, а новые ручные загрузки могут превысить лимит."
+                : "Защищённые треки не удаляются автоматически; при нехватке места сначала очищается кэш.");
+        TextView info = UiKit.tv(a, note, 12.5f, (lim > 0 && st.protectedMb() >= lim) ? UiKit.AMBER : UiKit.SUB, Fonts.uiRegular());
         info.setPadding(0, a.dp(6), 0, a.dp(10));
         c1.addView(info);
         FlowLayout r1 = new FlowLayout(a, a.dp(8), a.dp(8));
@@ -402,27 +410,40 @@ final class SettingsScreen {
                 () -> { ds.setAskBeforeDownload(!askDl); refresh(); }));
         r1.addView(pillBtn("В Music (AIMP)", UiKit.WHITE12, UiKit.TEXT, this::exportAllToMusic));
         c1.addView(r1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addOptionRow(c1, new String[]{"256", "512", "1024"},
-                new String[]{"Лимит 256 МБ", "Лимит 512 МБ", "Лимит 1 ГБ"},
+        addOptionRow(c1, new String[]{"512", "1024", "2048", "0"},
+                new String[]{"512 МБ", "1 ГБ", "2 ГБ", "Без лимита"},
                 String.valueOf(lim), val -> {
                     try { ds.setMaxMb(Integer.parseInt(val)); } catch (Throwable ignored) {}
-                    a.toast("Лимит кэша: " + val + " МБ");
+                    a.toast("0".equals(val) ? "Лимит снят — всё недостающее докачается" : ("Лимит: " + val + " МБ"));
+                    refresh();
+                });
+        TextView qLbl = UiKit.tv(a, "КАЧЕСТВО ЗАГРУЗКИ (для новых треков)", 11f, UiKit.SUB, Fonts.uiBold());
+        qLbl.setLetterSpacing(0.06f);
+        qLbl.setPadding(0, a.dp(10), 0, a.dp(4));
+        c1.addView(qLbl);
+        addOptionRow(c1, new String[]{"high", "econ"},
+                new String[]{"Обычное (128 кбит/с)", "Эконом (48 кбит/с)"},
+                econ ? "econ" : "high", val -> {
+                    boolean on = "econ".equals(val);
+                    ds.setEconomyQuality(on);
+                    a.toast(on ? "Новые треки будут качаться в 48 кбит/с (~в 2.5× меньше места)"
+                            : "Новые треки будут качаться в 128 кбит/с");
                     refresh();
                 });
         body.addView(c1, cardLp());
 
-        // Spicy Lyrics
+        // Тексты песен
         LinearLayout c2 = card();
-        c2.addView(sectionTitle("SPICY LYRICS"));
+        c2.addView(sectionTitle("ТЕКСТЫ ПЕСЕН"));
         boolean hasKey = !SpicyLyricsApi.getKey(a).isEmpty();
         TextView lInfo = UiKit.tv(a, hasKey
-                ? "Ключ Spicy Lyrics API задан. Тексты кэшируются на диск."
-                : "Используются Spotify/LRCLIB + синтез слогов + дисковый кэш.", 12.5f, UiKit.SUB, Fonts.uiRegular());
+                ? "Подключены послоговые тексты. Всё сохраняется для работы без интернета."
+                : "Тексты подгружаются автоматически и сохраняются для работы без интернета.", 12.5f, UiKit.SUB, Fonts.uiRegular());
         lInfo.setPadding(0, a.dp(6), 0, a.dp(10));
         c2.addView(lInfo);
-        c2.addView(pillBtn("Очистить кэш текстов", UiKit.WHITE12, UiKit.TEXT, () -> {
+        c2.addView(pillBtn("Очистить сохранённые тексты", UiKit.WHITE12, UiKit.TEXT, () -> {
             LyricsRepository.clearCache(a);
-            a.toast("Кэш текстов очищен");
+            a.toast("Сохранённые тексты очищены");
         }));
         body.addView(c2, cardLp());
 
@@ -448,21 +469,21 @@ final class SettingsScreen {
         cUpd.addView(ru);
         body.addView(cUpd, cardLp());
 
-        // Привязка к Spotify и перенос профиля на другое устройство (бэкап)
+        // Привязка к Spotify и перенос профиля на другое устройство
         LinearLayout cBak = card();
-        cBak.addView(sectionTitle("ПРОФИЛЬ И БЭКАП (ПРИВЯЗКА К SPOTIFY)"));
+        cBak.addView(sectionTitle("ПРОФИЛЬ И СОХРАНЕНИЕ"));
         Social soc = Social.get(a);
         String spStatus;
         if (soc.isSpotifyLinked()) {
             String spName = soc.linkedSpotifyName().isEmpty() ? soc.linkedSpotifyId() : soc.linkedSpotifyName();
             long ms = soc.lastCloudSyncMs();
-            String when = ms <= 0 ? "ожидает сохранения"
+            String when = ms <= 0 ? "сохранится автоматически"
                     : ((System.currentTimeMillis() - ms) < 60_000L ? "только что"
                     : (((System.currentTimeMillis() - ms) / 60_000L) + " мин назад"));
-            spStatus = "Привязан к Spotify: " + spName + "\nОблачный бэкап (зашифрован AES-256): " + when
-                    + ".\nПри переустановке войди в Spotify — друзья, плейлисты и лайки восстановятся сами.";
+            spStatus = "Привязан к Spotify: " + spName + "\nСохранено автоматически: " + when
+                    + ".\nПри смене телефона просто войди в Spotify — друзья, плейлисты и лайки вернутся сами.";
         } else {
-            spStatus = "Пока не привязан к Spotify. Войди в Spotify ниже — профиль, друзья, плейлисты и лайки привяжутся автоматически и восстановятся при переустановке.";
+            spStatus = "Войди в Spotify ниже — друзья, плейлисты и лайки сохранятся сами и вернутся на новом телефоне.";
         }
         TextView bInfo = UiKit.tv(a, spStatus, 12.5f, UiKit.SUB, Fonts.uiRegular());
         bInfo.setPadding(0, a.dp(6), 0, a.dp(10));
@@ -479,18 +500,79 @@ final class SettingsScreen {
                 refresh();
             }));
         }
-        rb.addView(pillBtn("Сохранить .json", UiKit.WHITE12, UiKit.TEXT, a::exportBackup));
-        rb.addView(pillBtn("Восстановить из файла", UiKit.WHITE12, UiKit.TEXT, a::pickBackupFile));
+        rb.addView(pillBtn("Сохранить копию", UiKit.WHITE12, UiKit.TEXT, a::exportBackup));
+        rb.addView(pillBtn("Восстановить копию", UiKit.WHITE12, UiKit.TEXT, a::pickBackupFile));
         cBak.addView(rb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         body.addView(cBak, cardLp());
 
-        // Spotify (необязательно)
+        // Синхронизация воспроизведения со Spotify (автономно на телефоне без ПК и на компьютере)
+        LinearLayout cMirror = card();
+        cMirror.addView(sectionTitle("СИНХРОНИЗАЦИЯ СО SPOTIFY"));
+        boolean mOn = PcSync.enabled(a);
+        boolean mFocus = PcSync.ignoreFocus(a);
+        SpicyConnect sc = SpicyConnect.get(a);
+        boolean selfOnly = SpicyConnect.TARGET_SELF.equals(sc.target());
+        String targetId = sc.effectiveTarget();
+        String targetName = "";
+        for (SpicyConnect.Device d : sc.devices()) {
+            if (d.id.equals(targetId)) { targetName = d.title(); break; }
+        }
+        String mStatus;
+        if (!sc.ready()) {
+            mStatus = "Войди в Spotify ниже — синхронизация заработает автономно прямо на телефоне.";
+        } else if (selfOnly) {
+            mStatus = sc.isSelfPlayerSupported()
+                    ? (sc.isSelfActive()
+                        ? "Режим: автономно на телефоне (активно, без ПК)."
+                        : "Режим: автономно на телефоне (без ПК) — включи любой трек.")
+                    : "Автономный режим отклонён Spotify (" + sc.selfError() + ").";
+        } else if (!targetName.isEmpty()) {
+            mStatus = "Подключено к устройству: " + targetName + " (без него переключится на телефон).";
+        } else if (sc.isSelfPlayerSupported()) {
+            mStatus = sc.isSelfActive()
+                    ? "Работает автономно на этом телефоне (без ПК)."
+                    : "Готово: работает автономно на телефоне без ПК (и подхватит ПК, если он открыт).";
+        } else {
+            mStatus = "Открой Spotify на ПК или другом устройстве.";
+        }
+        TextView mInfo = UiKit.tv(a,
+                "Передаёт текущий трек в твой аккаунт Spotify для Discord, друзей и других устройств — работает автономно прямо на телефоне без ПК.\n" + mStatus,
+                12.5f, UiKit.SUB, Fonts.uiRegular());
+        mInfo.setPadding(0, a.dp(6), 0, a.dp(10));
+        cMirror.addView(mInfo);
+        FlowLayout rm = new FlowLayout(a, a.dp(8), a.dp(8));
+        rm.addView(pillBtn(mOn ? "Синхронизация: Вкл" : "Синхронизация: Выкл",
+                mOn ? UiKit.GREEN : UiKit.WHITE12, mOn ? UiKit.ACCENT_TEXT : UiKit.TEXT, () -> {
+                    PcSync.setEnabled(a, !mOn);
+                    if (mOn) PcSync.onStop(a);
+                    refresh();
+                }));
+        rm.addView(pillBtn(mFocus ? "Не ставить паузу при Spotify" : "Пауза при другом плеере",
+                mFocus ? UiKit.GREEN : UiKit.WHITE12, mFocus ? UiKit.ACCENT_TEXT : UiKit.TEXT, () -> {
+                    PcSync.setIgnoreFocus(a, !mFocus);
+                    a.toast(!mFocus ? "Музыка не встанет на паузу, когда играет Spotify" : "Обычная пауза при запуске другого плеера");
+                    refresh();
+                }));
+        rm.addView(pillBtn("Режим / устройство", UiKit.WHITE12, UiKit.TEXT, this::openSpotifyDevicesDialog));
+        rm.addView(pillBtn("Отправить сейчас", UiKit.WHITE12, UiKit.TEXT, () -> {
+            final Track cur = a.currentTrack();
+            if (cur == null) { a.toast("Сейчас ничего не играет"); return; }
+            PlayerService ps = PlayerService.instance;
+            PcSync.sendNow(a, cur, ps != null ? ps.positionMs() : 0, (ok, res) -> {
+                a.toast(ok ? "В Spotify (" + res + "): " + cur.title : "Не удалось: " + res);
+                refresh();
+            });
+        }));
+        cMirror.addView(rm, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(cMirror, cardLp());
+
+        // Аккаунт Spotify
         LinearLayout c3 = card();
-        c3.addView(sectionTitle("ИМПОРТ ИЗ SPOTIFY (НЕОБЯЗАТЕЛЬНО)"));
+        c3.addView(sectionTitle("АККАУНТ SPOTIFY"));
         boolean connected = a.authToken != null && !a.authToken.isEmpty();
         TextView sInfo = UiKit.tv(a, connected
-                ? "Spotify подключён — можно синхронизировать свои старые плейлисты и профили артистов."
-                : "Не подключён. Весь плеер, поиск, рекомендации, друзья и Blend работают полностью сами.", 12.5f, UiKit.SUB, Fonts.uiRegular());
+                ? "Spotify подключён — плейлисты, друзья и автономная синхронизация на телефоне работают."
+                : "Войди, чтобы подтянуть свои плейлисты, не терять друзей при смене телефона и включить автономную синхронизацию со Spotify.", 12.5f, UiKit.SUB, Fonts.uiRegular());
         sInfo.setPadding(0, a.dp(6), 0, a.dp(10));
         c3.addView(sInfo);
         LinearLayout r3 = new LinearLayout(a);
@@ -504,6 +586,38 @@ final class SettingsScreen {
     }
 
     // ------------------------------------------------------------ диалоги редакторов
+
+    private void openSpotifyDevicesDialog() {
+        SpicyConnect sc = SpicyConnect.get(a);
+        sc.refreshCluster();
+        List<SpicyConnect.Device> devs = sc.devices();
+        final List<String> ids = new java.util.ArrayList<>();
+        final List<String> labels = new java.util.ArrayList<>();
+        ids.add(SpicyConnect.TARGET_AUTO);
+        labels.add("Авто (ПК если открыт, иначе этот телефон)");
+        ids.add(SpicyConnect.TARGET_SELF);
+        labels.add("Только этот телефон (автономно без ПК)");
+        for (SpicyConnect.Device d : devs) {
+            ids.add(d.id);
+            String type = d.type.isEmpty() ? "" : " · " + d.type;
+            labels.add(d.title() + type + (d.active ? " · играет" : "") + (d.controllable ? "" : " · только чтение"));
+        }
+        int checked = Math.max(0, ids.indexOf(sc.target()));
+        new AlertDialog.Builder(a)
+                .setTitle("Синхронизация со Spotify")
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, (dlg, which) -> {
+                    sc.setTarget(ids.get(which));
+                    // Если прямо сейчас играет трек и включена синхронизация — сразу применяем выбранный режим
+                    PlayerService ps = PlayerService.instance;
+                    if (PcSync.enabled(a) && ps != null && ps.track != null && ps.playing) {
+                        PcSync.onTrackStart(a, ps.track, ps.positionMs());
+                    }
+                    refresh();
+                    dlg.dismiss();
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
 
     private void openThemeEditor() {
         final EditText et = new EditText(a);
@@ -592,7 +706,6 @@ final class SettingsScreen {
     private void exportAllToMusic() {
         final List<Track> loc = a.localTracks();
         if (loc.isEmpty()) { a.toast("Нет скачанных треков"); return; }
-        a.toast("Экспортирую " + loc.size() + " " + UiKit.tracksWord(loc.size()) + " в Music/SpicyPlayer…");
         new Thread(() -> {
             int ok = 0;
             for (Track t : loc) if (LocalLibrary.exportToPublicMusic(a, t)) ok++;

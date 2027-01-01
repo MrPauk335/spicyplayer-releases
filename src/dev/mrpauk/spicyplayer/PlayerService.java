@@ -38,8 +38,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Own playback engine: MediaPlayer plays 30s Spotify previews (DRM-free mp3),
- * MediaSession + MediaStyle notification give lockscreen/notification controls.
+ * Свой аудиодвижок: локальные файлы (music / sc_cache / mz_cache) → YouTube (StreamProxy) →
+ * SoundCloud → Muzofond → 30-секундное превью Spotify. MediaSession + MediaStyle уведомление.
  */
 public class PlayerService extends Service implements MediaPlayer.OnPreparedListener,
         MediaPlayer.OnCompletionListener, MediaPlayer.OnErrorListener {
@@ -65,6 +65,11 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    /** Отдельный поток для обложек, чтобы загрузка обложки никогда не ждала цепочку поиска аудио. */
+    private final ExecutorService artIo = Executors.newSingleThreadExecutor();
+    /** Низкоприоритетная предзагрузка следующего трека очереди (чтобы Next/автопереход стартовали мгновенно). */
+    private final ExecutorService prefetchIo = Executors.newSingleThreadExecutor();
+    private volatile String prefetchedId = "";
 
     public Track track;
     public final List<Track> queue = new ArrayList<>();
@@ -77,6 +82,8 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     public String error = null;
     /** True when the current track is played from a full-length local file (not a 15–30 s preview). */
     public boolean local = false;
+    /** True when играет только 30-секундное превью Spotify (полной версии нет ни на YouTube, ни на SoundCloud). */
+    public boolean preview = false;
 
     private MediaPlayer mp;
     private MediaSession session;
@@ -104,9 +111,17 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                 long pos = positionMs();
                 Log.i(TAG, "full track arrived, switching " + track.id + " (" + track.title + ") at " + pos + " ms");
                 pendingSeekMs = pos;
+                boolean prevLocal = local;
+                boolean prevPreview = preview;
+                preparing = true;
+                playing = false;
                 local = true;
+                preview = false;
                 lastNotifStatus = "";
-                startPlayback(lf.getAbsolutePath(), playToken);
+                if (!startPlayback(lf.getAbsolutePath(), playToken)) {
+                    local = prevLocal;
+                    preview = prevPreview;
+                }
                 return;
             }
             // статус в уведомлении: обновляем только если реально идёт загрузка полного файла
@@ -128,6 +143,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     private AudioFocusRequest focusRequest;
     private boolean hasFocus = false;
     private boolean pausedByFocus = false;
+    private boolean duckedByFocus = false;
     private boolean noisyRegistered = false;
 
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
@@ -142,29 +158,51 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         }
     };
 
+    private boolean shouldIgnoreFocusLoss() {
+        if (!PcSync.enabled(this) || !PcSync.ignoreFocus(this)) return false;
+        // Входящий звонок/VoIP никогда не игнорируем
+        try {
+            if (am != null && am.getMode() != AudioManager.MODE_NORMAL) return false;
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
         switch (change) {
             case AudioManager.AUDIOFOCUS_LOSS:
+                if (shouldIgnoreFocusLoss()) break;
                 // Another app (e.g. official Spotify) took over for good: pause and stay paused.
                 pausedByFocus = false;
                 hasFocus = false;
                 if (playing || preparing) pauseForFocus(false);
                 break;
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                // Call, navigation prompt, etc.: pause, remember to resume when focus returns.
+                // Временная потеря (звонок, будильник) — ставим на паузу с возвратом
                 if (playing) {
                     pausedByFocus = true;
                     pauseForFocus(true);
                 }
                 break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                // Навигатор/уведомление — приглушаем громкость вместо жёсткой паузы
+                if (mp != null && playing) {
+                    duckedByFocus = true;
+                    try { mp.setVolume(0.22f, 0.22f); } catch (Throwable ignored) {}
+                }
+                break;
             case AudioManager.AUDIOFOCUS_GAIN:
                 hasFocus = true;
+                if (duckedByFocus && mp != null) {
+                    duckedByFocus = false;
+                    try { mp.setVolume(1f, 1f); } catch (Throwable ignored) {}
+                }
                 if (pausedByFocus && mp != null && !playing && !preparing) {
                     pausedByFocus = false;
                     try {
+                        mp.setVolume(1f, 1f);
                         mp.start();
                         playing = true;
+                        try { PcSync.onResume(this, track, positionMs()); } catch (Throwable ignored) {}
                         updateSessionState();
                         updateNotification();
                         notifyListeners();
@@ -191,7 +229,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                     .setAcceptsDelayedFocusGain(false)
-                    .setWillPauseWhenDucked(true)
+                    .setWillPauseWhenDucked(false)
                     .setOnAudioFocusChangeListener(focusListener, main)
                     .build();
         }
@@ -199,12 +237,12 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         session = new MediaSession(this, "SpicyPlayer");
         session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         session.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { if (track != null && !playing) toggle(); }
-            @Override public void onPause() { if (playing) toggle(); }
+            @Override public void onPlay() { setPlaying(true); }
+            @Override public void onPause() { setPlaying(false); }
             @Override public void onSkipToNext() { next(false); }
             @Override public void onSkipToPrevious() { prev(); }
             @Override public void onSeekTo(long pos) { seek(pos); }
-            @Override public void onStop() { if (playing) toggle(); }
+            @Override public void onStop() { setPlaying(false); }
         });
         try {
             Intent open = new Intent(this, MainActivity.class);
@@ -272,6 +310,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
     @Override public void onDestroy() {
         playToken++;
         main.removeCallbacks(upgradeCheck);
+        try { PcSync.onStop(this); } catch (Throwable ignored) {}
         releasePlayer();
         if (session != null) {
             try { session.setActive(false); session.release(); } catch (Throwable ignored) {}
@@ -281,6 +320,9 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             try { unregisterReceiver(noisyReceiver); } catch (Throwable ignored) {}
             noisyRegistered = false;
         }
+        try { io.shutdownNow(); } catch (Throwable ignored) {}
+        try { artIo.shutdownNow(); } catch (Throwable ignored) {}
+        try { prefetchIo.shutdownNow(); } catch (Throwable ignored) {}
         foregroundStarted = false;
         instance = null;
         super.onDestroy();
@@ -338,6 +380,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         playing = false;
         preparing = false;
         if (!transientLoss) abandonFocus();
+        try { PcSync.onPause(this, track, positionMs()); } catch (Throwable ignored) {}
         updateSessionState();
         updateNotification();
         notifyListeners();
@@ -384,13 +427,16 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         lastNotifStatus = "";
         rollNextShuffle();
         main.removeCallbacks(upgradeCheck);
+        // Гасим старый MediaPlayer сразу: если новый трек не найдётся или мы офлайн, старый не продолжит играть
+        releasePlayer();
         final int token = ++playToken;
         Store.addRecent(this, t);
-        // зеркалим запуск трека в Spotify на ПК (если включена синхронизация с ПК)
-        try { PcSync.onTrackStart(this, t, 0); } catch (Throwable ignored) {}
 
         File localFile = LocalLibrary.fileFor(this, t.id);
-        local = localFile != null;
+        File scCached = localFile == null ? SoundCloudAudio.cachedFile(this, t) : null;
+        File mzCached = (localFile == null && scCached == null) ? MuzofondAudio.cachedFile(this, t) : null;
+        local = localFile != null || scCached != null || mzCached != null;
+        preview = false;
 
         updateSessionMetadata();
         updateSessionState();
@@ -398,39 +444,119 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         notifyListeners();
         loadArtAsync(t, token);
 
-        if (localFile != null) {
-            Log.i(TAG, "full track " + t.id + " (" + t.title + ") -> " + localFile.length() + " bytes");
-            startPlayback(localFile.getAbsolutePath(), token);
+        if (local) {
+            File use = localFile != null ? localFile : (scCached != null ? scCached : mzCached);
+            Log.i(TAG, "full track " + t.id + " (" + t.title + ") -> " + use.length() + " bytes"
+                    + (localFile != null ? "" : (scCached != null ? " (SoundCloud cache)" : " (Muzofond cache)")));
+            startPlayback(use.getAbsolutePath(), token);
+        } else if (!isOnline()) {
+            // Офлайн: не дёргаем сеть (YouTube/SoundCloud) — сразу ищем следующий трек, который есть на устройстве.
+            preparing = false;
+            playing = false;
+            Log.i(TAG, "offline: " + t.id + " (" + t.title + ") not cached");
+            int n = queue.size();
+            int navDir = dir < 0 ? -1 : 1;
+            for (int step = 1; step < n; step++) {
+                int ni = ((index + navDir * step) % n + n) % n;
+                Track c = queue.get(ni);
+                if (c == null || c.id == null) continue;
+                File cf = LocalLibrary.fileFor(this, c.id);
+                File sf = cf == null ? SoundCloudAudio.cachedFile(this, c) : null;
+                File mf = (cf == null && sf == null) ? MuzofondAudio.cachedFile(this, c) : null;
+                if (cf == null && sf == null && mf == null) continue;
+                Log.i(TAG, "offline: skip to cached " + c.id + " (" + c.title + ")");
+                index = ni;
+                play(c, queue, ni, false, navDir);
+                return;
+            }
+            error = "Нет интернета — трек не скачан";
+            updateSessionState();
+            updateNotification();
+            notifyListeners();
         } else {
-            // Прямой стриминг полного трека через локальный Range-прокси (без пробников и без обязательной скачки на диск)
+            // Прямой стриминг полного трека через локальный Range-прокси (без обязательной скачки на диск).
+            // Фолбэк-цепочка: YouTube → SoundCloud → Muzofond → 30с превью Spotify.
+            // Между этапами проверяем playToken, чтобы быстрый скип не держал поток на старом треке.
             io.execute(() -> {
+                if (token != playToken) return;
                 String url = null;
+                File scFile = null;
+                File mzFile = null;
+                String prevUrl = null;
                 try {
                     url = StreamProxy.get().resolveTrackUrl(t);
                 } catch (Throwable e) {
                     Log.w(TAG, "stream resolve: " + e);
                 }
+                if (token != playToken) return;
+                if (url == null || url.isEmpty()) {
+                    try {
+                        scFile = SoundCloudAudio.ensureCachedFile(getApplicationContext(), t);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "soundcloud fallback: " + e);
+                    }
+                }
+                if (token != playToken) return;
+                if ((url == null || url.isEmpty()) && scFile == null) {
+                    try {
+                        mzFile = MuzofondAudio.ensureCachedFile(getApplicationContext(), t);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "muzofond fallback: " + e);
+                    }
+                }
+                if (token != playToken) return;
+                if ((url == null || url.isEmpty()) && scFile == null && mzFile == null) {
+                    try {
+                        prevUrl = SpotifyPreview.resolveUrl(t.id);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "preview fallback: " + e);
+                    }
+                }
+                if (token != playToken) return;
                 final String u = url;
+                final File sc = scFile;
+                final File mz = mzFile;
+                final String pu = prevUrl;
                 main.post(() -> {
                     if (token != playToken) return;
-                    if (u == null || u.isEmpty()) {
-                        preparing = false;
-                        playing = false;
-                        Log.i(TAG, "no stream for " + t.id + " (" + t.title + ")");
-                        if (queue.size() > 1 && noPreviewStreak < queue.size() - 1) {
-                            noPreviewStreak++;
-                            error = "Не удалось включить: " + t.title + " — пропускаю";
-                            if (lastNavDir < 0) prevSkip();
-                            else next(true);
-                            return;
-                        }
-                        error = "Нет интернета или трек недоступен";
-                        updateNotification();
-                        notifyListeners();
+                    if (u != null && !u.isEmpty()) {
+                        Log.i(TAG, "streaming full track " + t.id + " (" + t.title + ") via " + u);
+                        startPlayback(u, token);
                         return;
                     }
-                    Log.i(TAG, "streaming full track " + t.id + " (" + t.title + ") via " + u);
-                    startPlayback(u, token);
+                    if (sc != null && sc.length() > 0) {
+                        local = true;
+                        Log.i(TAG, "streaming full track " + t.id + " (" + t.title + ") via SoundCloud cache (" + sc.length() + " bytes)");
+                        startPlayback(sc.getAbsolutePath(), token);
+                        return;
+                    }
+                    if (mz != null && mz.length() > 0) {
+                        local = true;
+                        Log.i(TAG, "streaming full track " + t.id + " (" + t.title + ") via Muzofond cache (" + mz.length() + " bytes)");
+                        startPlayback(mz.getAbsolutePath(), token);
+                        return;
+                    }
+                    if (pu != null && !pu.isEmpty()) {
+                        preview = true;
+                        local = false;
+                        Log.i(TAG, "streaming preview " + t.id + " (" + t.title + ") via " + pu);
+                        startPlayback(pu, token);
+                        return;
+                    }
+                    preparing = false;
+                    playing = false;
+                    Log.i(TAG, "no stream for " + t.id + " (" + t.title + ")");
+                    if (queue.size() > 1 && noPreviewStreak < queue.size() - 1) {
+                        noPreviewStreak++;
+                        error = "Не нашёл полную версию: " + t.title + " — пропускаю";
+                        if (lastNavDir < 0) prevSkip();
+                        else next(true);
+                        return;
+                    }
+                    error = "Не нашёл полную версию: " + t.title;
+                    updateSessionState();
+                    updateNotification();
+                    notifyListeners();
                 });
             });
         }
@@ -438,7 +564,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
 
     private void loadArtAsync(Track t, final int token) {
         if (t.art == null || t.art.isEmpty()) return;
-        io.execute(() -> {
+        artIo.execute(() -> {
             final Bitmap b = ArtLoader.getSync(this, t.art);
             if (b == null) return;
             main.post(() -> {
@@ -450,8 +576,28 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         });
     }
 
-    private void startPlayback(String url, int token) {
+    private boolean isOnline() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.Network nw = cm.getActiveNetwork();
+                if (nw == null) return false;
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(nw);
+                return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            }
+            @SuppressWarnings("deprecation")
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected();
+        } catch (Throwable ignored) {
+            return true; // при сомнениях не блокируем воспроизведение
+        }
+    }
+
+    private boolean startPlayback(String url, int token) {
         releasePlayer();
+        preparing = true;
+        playing = false;
         try {
             mp = new MediaPlayer();
             try {
@@ -465,14 +611,17 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             mp.setOnErrorListener(this);
             mp.setDataSource(url);
             mp.prepareAsync();
+            return true;
         } catch (Throwable e) {
             Log.w(TAG, "startPlayback: " + e);
             mp = null;
             preparing = false;
             playing = false;
             error = "Не удалось воспроизвести трек";
+            updateSessionState();
             updateNotification();
             notifyListeners();
+            return false;
         }
     }
 
@@ -480,7 +629,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         if (m != mp) return;
         preparing = false;
         noPreviewStreak = 0;
-        if (!requestFocus()) {
+        if (!requestFocus() && !shouldIgnoreFocusLoss()) {
             playing = false;
             error = "Звук занят другим приложением";
             updateSessionState();
@@ -503,9 +652,11 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             if (startPaused) {
                 playing = false;
                 abandonFocus();
+                try { PcSync.onPause(this, track, positionMs()); } catch (Throwable ignored) {}
             } else {
                 m.start();
                 playing = true;
+                try { PcSync.onTrackStart(this, track, positionMs()); } catch (Throwable ignored) {}
             }
             error = null;
         } catch (Throwable e) {
@@ -513,6 +664,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             error = local ? "Не удалось воспроизвести файл" : "Ошибка воспроизведения";
         }
         if (!local && playing) main.postDelayed(upgradeCheck, 1500);
+        if (playing) main.postDelayed(this::prefetchNext, 1800);
         updateSessionMetadata();
         updateSessionState();
         updateNotification();
@@ -524,6 +676,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         if (m != mp) return;
         if (repeat == 2) {
             try { m.seekTo(0); m.start(); playing = true; } catch (Throwable ignored) {}
+            try { PcSync.onTrackStart(this, track, 0); } catch (Throwable ignored) {}
             updateSessionState();
             notifyListeners();
             return;
@@ -545,22 +698,81 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             updateNotification();
             notifyListeners();
             io.execute(() -> {
+                if (tok != playToken) return;
                 String url = null;
-                try {
-                    StreamProxy.get().invalidate(ft);
-                    YouTubeAudio.refreshVisitor();
-                    url = StreamProxy.get().resolveTrackUrl(ft);
-                } catch (Throwable e) {
-                    Log.w(TAG, "stream retry resolve: " + e);
+                File scFile = null;
+                File mzFile = null;
+                String prevUrl = null;
+                if (isOnline()) {
+                    try {
+                        StreamProxy.get().invalidate(ft);
+                        YouTubeAudio.refreshVisitor();
+                        url = StreamProxy.get().resolveTrackUrl(ft);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "stream retry resolve: " + e);
+                    }
+                    if (tok != playToken) return;
+                    if (url == null || url.isEmpty()) {
+                        try { scFile = SoundCloudAudio.ensureCachedFile(getApplicationContext(), ft); } catch (Throwable ignored) {}
+                    }
+                    if (tok != playToken) return;
+                    if ((url == null || url.isEmpty()) && scFile == null) {
+                        try { mzFile = MuzofondAudio.ensureCachedFile(getApplicationContext(), ft); } catch (Throwable ignored) {}
+                    }
+                    if (tok != playToken) return;
+                    if ((url == null || url.isEmpty()) && scFile == null && mzFile == null) {
+                        try { prevUrl = SpotifyPreview.resolveUrl(ft.id); } catch (Throwable ignored) {}
+                    }
                 }
+                if (tok != playToken) return;
                 final String u = url;
+                final File sc = scFile;
+                final File mz = mzFile;
+                final String pu = prevUrl;
                 main.post(() -> {
                     if (tok != playToken) return;
                     if (u != null && !u.isEmpty()) {
+                        preview = false;
                         startPlayback(u, tok);
+                    } else if (sc != null && sc.length() > 0) {
+                        local = true;
+                        preview = false;
+                        startPlayback(sc.getAbsolutePath(), tok);
+                    } else if (mz != null && mz.length() > 0) {
+                        local = true;
+                        preview = false;
+                        startPlayback(mz.getAbsolutePath(), tok);
+                    } else if (pu != null && !pu.isEmpty()) {
+                        preview = true;
+                        local = false;
+                        startPlayback(pu, tok);
+                    } else if (!isOnline()) {
+                        preparing = false;
+                        playing = false;
+                        preview = false;
+                        error = "Нет интернета — трек не скачан";
+                        updateSessionState();
+                        updateNotification();
+                        notifyListeners();
+                    } else if (queue.size() > 1 && noPreviewStreak < queue.size() - 1) {
+                        noPreviewStreak++;
+                        preview = false;
+                        if (lastNavDir < 0) prevSkip();
+                        else if (repeat == 0 && index >= queue.size() - 1) {
+                            preparing = false;
+                            playing = false;
+                            error = "Не удалось воспроизвести трек";
+                            try { PcSync.onPause(this, track, 0); } catch (Throwable ignored) {}
+                            updateSessionState();
+                            updateNotification();
+                            notifyListeners();
+                        } else {
+                            next(true);
+                        }
                     } else {
                         preparing = false;
                         playing = false;
+                        preview = false;
                         error = "Не удалось воспроизвести трек";
                         updateSessionState();
                         updateNotification();
@@ -572,6 +784,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         }
         preparing = false;
         playing = false;
+        preview = false;
         error = local ? "Не удалось воспроизвести файл" : "Не удалось воспроизвести трек";
         updateSessionState();
         updateNotification();
@@ -599,7 +812,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         try {
             boolean actuallyPlaying = mp.isPlaying();
             if (want && !actuallyPlaying) {
-                if (!requestFocus()) {
+                if (!requestFocus() && !shouldIgnoreFocusLoss()) {
                     error = "Звук занят другим приложением";
                     notifyListeners();
                     return;
@@ -615,7 +828,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                 mp.pause();
                 playing = false;
                 abandonFocus();
-                try { PcSync.onPause(this, track); } catch (Throwable ignored) {}
+                try { PcSync.onPause(this, track, positionMs()); } catch (Throwable ignored) {}
             } else {
                 playing = actuallyPlaying;
                 return;
@@ -652,6 +865,46 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         }
     }
 
+    /** Предзагрузить URL/кэш следующего трека очереди в фоне, пока играет текущий. */
+    private void prefetchNext() {
+        if (!playing || !isOnline()) return;
+        final Track nextT = peekNext();
+        if (nextT == null || nextT.id == null || nextT.id.isEmpty()) return;
+        if (nextT.id.equals(prefetchedId)) return;
+        if (LocalLibrary.fileFor(this, nextT.id) != null
+                || SoundCloudAudio.cachedFile(this, nextT) != null
+                || MuzofondAudio.cachedFile(this, nextT) != null) {
+            prefetchedId = nextT.id;
+            return;
+        }
+        prefetchedId = nextT.id;
+        final int tok = playToken;
+        prefetchIo.execute(() -> {
+            if (tok != playToken || !isOnline()) return;
+            try {
+                String url = StreamProxy.get().resolveTrackUrl(nextT);
+                if (url != null && !url.isEmpty()) {
+                    Log.i(TAG, "prefetch ready (YT): " + nextT.id + " (" + nextT.title + ")");
+                    return;
+                }
+                if (tok != playToken) return;
+                File sc = SoundCloudAudio.ensureCachedFile(getApplicationContext(), nextT);
+                if (sc != null) {
+                    Log.i(TAG, "prefetch ready (SC): " + nextT.id + " (" + nextT.title + ")");
+                    return;
+                }
+                if (tok != playToken) return;
+                File mz = MuzofondAudio.ensureCachedFile(getApplicationContext(), nextT);
+                if (mz != null) {
+                    Log.i(TAG, "prefetch ready (MZ): " + nextT.id + " (" + nextT.title + ")");
+                    return;
+                }
+                if (tok != playToken) return;
+                SpotifyPreview.resolveUrl(nextT.id);
+            } catch (Throwable ignored) {}
+        });
+    }
+
     /** Трек, который реально включится при следующем нажатии Next (с учётом shuffle). */
     public Track peekNext() {
         int n = queue.size();
@@ -660,6 +913,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
             if (nextShuffledIdx < 0 || nextShuffledIdx >= n || nextShuffledIdx == index) rollNextShuffle();
             return (nextShuffledIdx >= 0 && nextShuffledIdx < n) ? queue.get(nextShuffledIdx) : null;
         }
+        if (repeat == 0 && index + 1 >= n) return null;
         return queue.get((index + 1) % n);
     }
 
@@ -685,6 +939,7 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
                     if (mp != null) {
                         try { mp.pause(); mp.seekTo(0); } catch (Throwable ignored) {}
                     }
+                    try { PcSync.onPause(this, track, 0); } catch (Throwable ignored) {}
                     updateSessionState();
                     updateNotification();
                     notifyListeners();
@@ -801,7 +1056,9 @@ public class PlayerService extends Service implements MediaPlayer.OnPreparedList
         // id/URI Spotify-трека и обложка: по ним наш плеер узнают система, «пульт» и внешние интеграции
         if (t.id != null && !t.id.isEmpty()) {
             b.putString(MediaMetadata.METADATA_KEY_MEDIA_ID, t.id);
-            b.putString(MediaMetadata.METADATA_KEY_MEDIA_URI, "spotify:track:" + t.id);
+            if (!t.id.startsWith("dz") && !t.id.startsWith("it") && t.id.length() == 22) {
+                b.putString(MediaMetadata.METADATA_KEY_MEDIA_URI, "spotify:track:" + t.id);
+            }
         }
         if (t.art != null && !t.art.isEmpty()) {
             b.putString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI, t.art);

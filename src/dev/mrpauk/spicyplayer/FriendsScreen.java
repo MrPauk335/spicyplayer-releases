@@ -134,15 +134,18 @@ final class FriendsScreen implements Social.Listener {
         prof.addView(profScroll);
         col.addView(prof, cardLp());
 
-        connStatusTv = UiKit.tv(a, "Нет связи с сервером друзей — переподключение…", 12f, UiKit.AMBER, Fonts.uiRegular());
+        connStatusTv = UiKit.tv(a, "", 12f, UiKit.AMBER, Fonts.uiRegular());
         connStatusTv.setPadding(a.dp(4), a.dp(8), 0, 0);
         connStatusTv.setVisibility(View.GONE);
         col.addView(connStatusTv);
 
-        // ---- входящие заявки в друзья (сразу наверху, чтобы не искать внизу экрана!)
+        // ---- входящие заявки в друзья и приглашения слушать вместе (сразу наверху!)
         reqBox = new LinearLayout(a);
         reqBox.setOrientation(LinearLayout.VERTICAL);
         col.addView(reqBox, cardLp());
+        inboxBox = new LinearLayout(a);
+        inboxBox.setOrientation(LinearLayout.VERTICAL);
+        col.addView(inboxBox, cardLp());
 
         // ---- твои вкусы: карточки любимых артистов (кликабельные профили Spotify)
         artistsBox = new LinearLayout(a);
@@ -181,9 +184,6 @@ final class FriendsScreen implements Social.Listener {
         roomBox = new LinearLayout(a);
         roomBox.setOrientation(LinearLayout.VERTICAL);
         col.addView(roomBox, cardLp());
-        inboxBox = new LinearLayout(a);
-        inboxBox.setOrientation(LinearLayout.VERTICAL);
-        col.addView(inboxBox, cardLp());
 
         sv.addView(col);
         page.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -278,7 +278,7 @@ final class FriendsScreen implements Social.Listener {
             String id = Social.formatId(Social.get(a).myId());
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType("text/plain");
-            send.putExtra(Intent.EXTRA_TEXT, "Добавь меня в SpicyPlayer — мой ID: " + id + " (Друзья → Добавить друга)");
+            send.putExtra(Intent.EXTRA_TEXT, "Добавь меня в SpicyPlayer — мой ID: " + id + " (Профиль → Добавить друга)");
             Intent chooser = Intent.createChooser(send, "Поделиться ID");
             a.startActivity(chooser);
         } catch (Throwable ignored) {}
@@ -352,7 +352,6 @@ final class FriendsScreen implements Social.Listener {
                         final SpotifySync.Entity e = sp.get(which - spOffset);
                         final String token = a.authToken;
                         if (token == null || token.isEmpty()) { a.toast("Нужен вход в Spotify (токен ещё не получен)"); return; }
-                        a.toast("Загружаю плейлист «" + e.name + "»…");
                         new Thread(() -> {
                             String err = null;
                             int n = 0;
@@ -800,7 +799,18 @@ final class FriendsScreen implements Social.Listener {
                 acts.addView(bInv, lp3);
                 LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 lp4.setMargins(a.dp(6), 0, 0, 0);
-                acts.addView(btn("✕", UiKit.WHITE12, UiKit.SUB, () -> { s.removeFriend(f.id); refresh(); }), lp4);
+                acts.addView(btn("✕", UiKit.WHITE12, UiKit.SUB, () -> {
+                    new AlertDialog.Builder(a)
+                            .setTitle("Удалить из друзей?")
+                            .setMessage("Убрать " + displayName(f) + " из списка друзей?")
+                            .setPositiveButton("Удалить", (d, w) -> {
+                                s.removeFriend(f.id);
+                                a.toast("Удалён из друзей");
+                                refresh();
+                            })
+                            .setNegativeButton("Отмена", null)
+                            .show();
+                }), lp4);
                 actScroll.addView(acts);
                 row.addView(actScroll);
                 friendsBox.addView(row);
@@ -826,11 +836,11 @@ final class FriendsScreen implements Social.Listener {
             } else if ("host".equals(room.role)) {
                 roomBox.setVisibility(View.VISIBLE);
                 roomBox.addView(sectionTitle("СОВМЕСТНОЕ ПРОСЛУШИВАНИЕ"));
-                roomBox.addView(UiKit.tv(a, "Группа · ты хост", 17f, UiKit.GREEN, Fonts.uiBold()));
+                roomBox.addView(UiKit.tv(a, "Музыку ставишь ты", 17f, UiKit.GREEN, Fonts.uiBold()));
                 PlayerService ps = PlayerService.instance;
                 String now = ps != null && ps.track != null
                         ? (ps.playing ? "▶ " : "⏸ ") + ps.track.title + " — " + ps.track.artists
-                        : "включи любой трек — гости услышат его";
+                        : "включи любой трек — друзья услышат его";
                 TextView nt = UiKit.tv(a, now, 13f, UiKit.TEXT, Fonts.uiRegular());
                 nt.setPadding(0, a.dp(6), 0, a.dp(8));
                 roomBox.addView(nt);

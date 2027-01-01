@@ -3,12 +3,15 @@ package dev.mrpauk.spicyplayer;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +25,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.zip.GZIPInputStream;
 
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -54,6 +58,12 @@ final class SpicyConnect {
     private static final String CLIENT_ID = "d8a5ed958d274c2e8ee717e6a4b0971d"; // веб-плеер
     private static final String APP_VERSION = "1.2.46.424.g0c1a3a4d";
     private static final String APP_PLATFORM = "WebPlayer";
+    private static final String SPIRC_VERSION = "3.2.6";
+
+    /** Цель по умолчанию: ПК/внешнее устройство если открыто, иначе автономно сам телефон. */
+    static final String TARGET_AUTO = "";
+    /** Явно публиковать статус только с этого телефона (автономно без ПК). */
+    static final String TARGET_SELF = "__self__";
 
     private static volatile SpicyConnect instance;
 
@@ -116,11 +126,14 @@ final class SpicyConnect {
     private final Context ctx;
     private final SharedPreferences prefs;
     private final SecureRandom rnd = new SecureRandom();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    /** Наш device id (40 hex) — подставляется в from/… команд. */
+    /** Наш device id (40 hex) — подставляется в from/… команд и в автономное устройство телефона. */
     final String deviceId;
-    /** Скрытый наблюдатель: {@code hobs_<deviceId>}, обрезанный до 40 символов, как в веб-плеере. */
+    /** Скрытый наблюдатель: {@code hobs_<deviceId>}, обрезанный до 40 символов (фолбэк, если плеер не принят). */
     final String observerId;
+    /** Идентификатор сессии Connect для автономной публикации player_state. */
+    private final String sessionId;
 
     private volatile String token = "";
     private volatile String clientToken = "";
@@ -130,14 +143,30 @@ final class SpicyConnect {
     private volatile String spclientHost = "gew1-spclient.spotify.com";
     private volatile long hostsExp = 0;
     private volatile boolean registered = false;
+    private volatile boolean selfPlayerSupported = false;
+    private volatile boolean selfActive = false;
     private volatile boolean wantRun = false;
     private volatile String lastError = "";
+    private volatile String selfError = "";
+
+    private volatile String playbackId = "";
+    private volatile String lastSelfTrackUri = "";
+    private volatile long startedPlayingAt = 0L;
+    private volatile Track lastLocalTrack = null;
+    private volatile String lastLocalUri = "";
+    private volatile long lastLocalPos = 0L;
+    private volatile long lastLocalDur = 0L;
+    private volatile boolean lastLocalPaused = true;
+    private volatile boolean lastLocalShuffle = false;
+    private volatile int lastLocalRepeat = 0;
+    private volatile long lastLocalAt = 0L;
 
     private volatile List<Device> devices = new ArrayList<>();
     private volatile PlayerState state = null;
     private volatile String activeDeviceId = "";
 
     private volatile Listener listener;
+    private volatile Runnable tokenRefreshCallback;
     private Ws ws;
 
     private SpicyConnect(Context c) {
@@ -145,21 +174,48 @@ final class SpicyConnect {
         prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String id = prefs.getString("device_id", "");
         if (id == null || id.length() != 40) {
-            StringBuilder b = new StringBuilder(40);
-            byte[] raw = new byte[20];
-            rnd.nextBytes(raw);
-            for (byte v : raw) b.append(String.format(Locale.US, "%02x", v & 0xff));
-            id = b.toString();
+            id = randomHex(20);
             prefs.edit().putString("device_id", id).apply();
         }
         deviceId = id;
         String obs = "hobs_" + id;
         observerId = obs.length() > 40 ? obs.substring(0, 40) : obs;
+        sessionId = UUID.randomUUID().toString().replace("-", "");
+    }
+
+    private String randomHex(int bytes) {
+        StringBuilder b = new StringBuilder(bytes * 2);
+        byte[] raw = new byte[bytes];
+        rnd.nextBytes(raw);
+        for (byte v : raw) b.append(String.format(Locale.US, "%02x", v & 0xff));
+        return b.toString();
+    }
+
+    String deviceDisplayName() {
+        String m = Build.MODEL == null ? "" : Build.MODEL.trim();
+        if (m.isEmpty()) return "SpicyPlayer";
+        String full = "SpicyPlayer (" + m + ")";
+        return full.length() > 32 ? full.substring(0, 32) : full;
     }
 
     // ------------------------------------------------------------------ публичный API
 
     void setListener(Listener l) { listener = l; }
+
+    void setTokenRefreshCallback(Runnable r) { tokenRefreshCallback = r; }
+
+    void requestTokenRefresh() {
+        Runnable r = tokenRefreshCallback;
+        if (r != null) {
+            try { r.run(); } catch (Throwable ignored) {}
+        }
+    }
+
+    boolean isSelfPlayerSupported() { return selfPlayerSupported; }
+
+    boolean isSelfActive() { return selfActive; }
+
+    String selfError() { return selfError; }
 
     /** Убирает префикс "Bearer " — WebSocket и заголовок Authorization требуют разный формат. */
     private static String stripBearer(String t) {
@@ -214,15 +270,59 @@ final class SpicyConnect {
 
     void setAutoSync(boolean on) { prefs.edit().putBoolean("auto", on).apply(); }
 
-    /** Куда слать: выбранное устройство, иначе активное (если оно не наше). */
+    /**
+     * Куда слать: явно выбранное устройство; иначе лучшее управляемое (компьютер важнее телефона,
+     * активное важнее простаивающего); иначе активное, если оно не наше. Так «зеркало» работает
+     * без ручного выбора устройства, даже когда Spotify на ПК стоит на паузе (active_device_id пуст).
+     */
+    private static boolean isWebPlayer(Device d) {
+        if (d == null) return false;
+        String n = (d.name == null ? "" : d.name).toLowerCase(Locale.US);
+        String b = (d.brand == null ? "" : d.brand).toLowerCase(Locale.US);
+        String m = (d.model == null ? "" : d.model).toLowerCase(Locale.US);
+        return n.contains("web player") || m.contains("web player") || b.contains("web player");
+    }
+
     String effectiveTarget() {
+        List<Device> list = devices;
         String t = target();
+        if (TARGET_SELF.equals(t)) return "";
         if (t != null && !t.isEmpty()) {
-            for (Device d : devices) if (d.id.equals(t)) return t;
+            for (Device d : list) if (d.id.equals(t)) return t;
         }
+        Device best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (Device d : list) {
+            if (d == null || d.id == null || d.id.isEmpty()) continue;
+            if (d.id.equals(deviceId) || d.id.equals(observerId) || !d.controllable) continue;
+            // Не перехватываем команды в собственный скрытый WebView (Web Player (Chrome))
+            if (isWebPlayer(d)) continue;
+            int score = deviceScore(d);
+            if (score > bestScore) {
+                bestScore = score;
+                best = d;
+            }
+        }
+        if (best != null) return best.id;
         String a = activeDeviceId;
-        if (a != null && !a.isEmpty() && !a.equals(deviceId) && !a.equals(observerId)) return a;
+        if (a != null && !a.isEmpty() && !a.equals(deviceId) && !a.equals(observerId)) {
+            for (Device d : list) if (a.equals(d.id) && isWebPlayer(d)) return "";
+            return a;
+        }
         return "";
+    }
+
+    private static int deviceScore(Device d) {
+        String type = d.type == null ? "" : d.type;
+        int score;
+        if ("computer".equals(type)) score = 100;
+        else if ("tablet".equals(type)) score = 60;
+        else if ("speaker".equals(type) || "tv".equals(type) || "castvideo".equals(type)
+                || "castaudio".equals(type) || "avs".equals(type)) score = 40;
+        else if ("smartphone".equals(type)) score = 10;
+        else score = 30;
+        if (d.active) score += 15;
+        return score;
     }
 
     /** Переносит воспроизведение на устройство. {@code restore}: restore | pause | resume. */
@@ -318,15 +418,230 @@ final class SpicyConnect {
     /** Принудительно перечитать cluster (обычно он приходит push-ом). */
     void refreshCluster() {
         if (!ready()) return;
+        final String queryId = selfPlayerSupported ? deviceId : observerId;
         new Thread(() -> {
             try {
                 StringBuilder out = new StringBuilder();
-                int code = http("GET", spclientBase() + "/connect-state/v1/cluster?device_id=" + observerId, null, false, out);
+                int code = http("GET", spclientBase() + "/connect-state/v1/cluster?device_id=" + queryId, null, false, out);
                 if (code == 200 && out.length() > 0) parseCluster(new JSONObject(out.toString()));
             } catch (Throwable e) {
                 Log.w(TAG, "connect cluster: " + e);
             }
         }, "sp-connect-cluster").start();
+    }
+
+    // ------------------------------------------------------------------ автономный плеер на телефоне (без ПК)
+
+    private JSONObject buildPlayerDeviceInfo() throws Exception {
+        JSONObject caps = new JSONObject();
+        caps.put("can_be_player", true);
+        caps.put("hidden", false);
+        caps.put("is_observable", true);
+        caps.put("is_controllable", true);
+        caps.put("needs_full_player_state", true);
+        caps.put("supports_transfer_command", true);
+        caps.put("supports_playlist_v2", true);
+        caps.put("supports_command_request", true);
+        caps.put("supports_set_options_command", true);
+        caps.put("supports_gzip_pushes", false);
+        caps.put("gaia_eq_connect_id", true);
+        caps.put("command_acks", true);
+        caps.put("volume_steps", 64);
+        JSONArray types = new JSONArray();
+        types.put("audio/track");
+        caps.put("supported_types", types);
+
+        JSONObject info = new JSONObject();
+        info.put("can_play", true);
+        info.put("volume", 65535);
+        info.put("name", deviceDisplayName());
+        info.put("device_id", deviceId);
+        info.put("device_type", "SMARTPHONE");
+        info.put("brand", Build.MANUFACTURER == null || Build.MANUFACTURER.isEmpty() ? "Android" : Build.MANUFACTURER);
+        info.put("model", Build.MODEL == null || Build.MODEL.isEmpty() ? "Phone" : Build.MODEL);
+        info.put("client_id", CLIENT_ID);
+        info.put("device_software_version", APP_VERSION);
+        info.put("spirc_version", SPIRC_VERSION);
+        info.put("capabilities", caps);
+        return info;
+    }
+
+    private JSONObject buildIdlePlayerState(long now) throws Exception {
+        JSONObject opts = new JSONObject();
+        opts.put("shuffling_context", false);
+        opts.put("repeating_context", false);
+        opts.put("repeating_track", false);
+        JSONObject ps = new JSONObject();
+        ps.put("timestamp", now);
+        ps.put("session_id", sessionId);
+        ps.put("playback_speed", 1.0);
+        ps.put("is_playing", false);
+        ps.put("is_paused", false);
+        ps.put("is_buffering", false);
+        ps.put("is_system_initiated", true);
+        ps.put("options", opts);
+        return ps;
+    }
+
+    private static String spotifyImageUri(String url) {
+        if (url == null || url.isEmpty()) return "";
+        if (url.startsWith("spotify:image:")) return url;
+        int i = url.indexOf("i.scdn.co/image/");
+        if (i >= 0) {
+            String hash = url.substring(i + "i.scdn.co/image/".length());
+            int q = hash.indexOf('?');
+            if (q >= 0) hash = hash.substring(0, q);
+            if (hash.length() >= 16) return "spotify:image:" + hash;
+        }
+        return "";
+    }
+
+    private static String trackUid(String trackUri) {
+        if (trackUri == null) return "0000000000000000";
+        long h1 = trackUri.hashCode() & 0xffffffffL;
+        long h2 = (trackUri + ":spicy").hashCode() & 0xffffffffL;
+        return String.format(Locale.US, "%08x%08x", h1, h2);
+    }
+
+    /**
+     * Автономная синхронизация со Spotify прямо с телефона (без ПК и без официального Spotify):
+     * публикует {@code PutStateRequest} от имени устройства {@code SpicyPlayer} в {@code connect-state/v1/devices/<deviceId>}.
+     * Схема полей — по {@code connect.proto}, {@code player.proto} и {@code librespot/connect/src/state.rs}.
+     */
+    boolean publishLocalState(Track t, String trackUri, long posMs, long durMs,
+                              boolean paused, boolean shuffling, int repeatMode) {
+        if (!ready() || !selfPlayerSupported || trackUri == null || trackUri.isEmpty()) return false;
+        try {
+            long now = System.currentTimeMillis();
+            if (!trackUri.equals(lastSelfTrackUri) || playbackId.isEmpty()) {
+                playbackId = randomHex(16);
+                lastSelfTrackUri = trackUri;
+            }
+            if (!selfActive || startedPlayingAt <= 0L) {
+                startedPlayingAt = now;
+            }
+            long dur = durMs > 0 ? durMs : (t != null && t.durationMs > 0 ? t.durationMs : 180_000L);
+            long pos = Math.max(0L, Math.min(posMs, dur));
+
+            JSONObject meta = new JSONObject();
+            if (t != null) {
+                if (t.title != null && !t.title.isEmpty()) meta.put("title", t.title);
+                if (t.artists != null && !t.artists.isEmpty()) meta.put("artist_name", t.artists);
+                if (t.album != null && !t.album.isEmpty()) meta.put("album_title", t.album);
+                String img = spotifyImageUri(t.art);
+                if (!img.isEmpty()) meta.put("image_url", img);
+            }
+            meta.put("duration", String.valueOf(dur));
+            meta.put("context_uri", trackUri);
+            meta.put("entity_uri", trackUri);
+
+            JSONObject tr = new JSONObject();
+            tr.put("uri", trackUri);
+            tr.put("uid", trackUid(trackUri));
+            tr.put("provider", "context");
+            tr.put("metadata", meta);
+
+            JSONObject opts = new JSONObject();
+            opts.put("shuffling_context", shuffling);
+            opts.put("repeating_context", repeatMode == 1);
+            opts.put("repeating_track", repeatMode == 2);
+
+            JSONObject ps = new JSONObject();
+            ps.put("timestamp", now);
+            ps.put("context_uri", trackUri);
+            ps.put("context_url", "context://" + trackUri);
+            ps.put("session_id", sessionId);
+            ps.put("playback_id", playbackId);
+            ps.put("position_as_of_timestamp", pos);
+            ps.put("duration", dur);
+            // Из librespot/connect/src/state.rs (set_status): на паузе is_playing и is_buffering = true, speed = 0.0
+            ps.put("playback_speed", paused ? 0.0 : 1.0);
+            ps.put("is_playing", true);
+            ps.put("is_paused", paused);
+            ps.put("is_buffering", paused);
+            ps.put("is_system_initiated", false);
+            ps.put("track", tr);
+            ps.put("options", opts);
+
+            JSONObject dev = new JSONObject();
+            dev.put("device_info", buildPlayerDeviceInfo());
+            dev.put("player_state", ps);
+
+            JSONObject req = new JSONObject();
+            req.put("member_type", "CONNECT_STATE");
+            req.put("is_active", true);
+            req.put("put_state_reason", "PLAYER_STATE_CHANGED");
+            req.put("started_playing_at", startedPlayingAt);
+            req.put("has_been_playing_for_ms", Math.max(0L, now - startedPlayingAt));
+            req.put("client_side_timestamp", now);
+            req.put("device", dev);
+
+            StringBuilder out = new StringBuilder();
+            int code = http("PUT", spclientBase() + "/connect-state/v1/devices/" + deviceId, req.toString(), true, out);
+            if (code == 200) {
+                selfActive = true;
+                selfError = "";
+                lastError = "";
+                lastLocalTrack = t;
+                lastLocalUri = trackUri;
+                lastLocalPos = pos;
+                lastLocalDur = dur;
+                lastLocalPaused = paused;
+                lastLocalShuffle = shuffling;
+                lastLocalRepeat = repeatMode;
+                lastLocalAt = now;
+                Log.i(TAG, "connect self put_state ok (" + (paused ? "pause" : "play") + " " + trackUri + " pos=" + pos + ")");
+                if (out.length() > 0) {
+                    try { parseCluster(new JSONObject(out.toString())); } catch (Throwable ignored) {}
+                } else {
+                    dump();
+                }
+                status(paused ? "автономно на телефоне (пауза)" : "автономно на телефоне");
+                return true;
+            }
+            selfError = "put_state http " + code + " " + shortOut(out);
+            lastError = selfError;
+            Log.w(TAG, "connect self " + selfError);
+            if (code == 401) {
+                registered = false;
+                requestTokenRefresh();
+            }
+            dump();
+            return false;
+        } catch (Throwable e) {
+            selfError = "put_state: " + e;
+            lastError = selfError;
+            Log.w(TAG, "connect self put_state: " + e);
+            return false;
+        }
+    }
+
+    /** Пометить наше автономное устройство неактивным (стоп сервиса или переключение на ПК). */
+    void deactivateLocal() {
+        boolean was = selfActive;
+        selfActive = false;
+        startedPlayingAt = 0L;
+        lastLocalUri = "";
+        if (!was || !ready() || !selfPlayerSupported) return;
+        try {
+            int code = http("PUT", spclientBase() + "/connect-state/v1/devices/" + deviceId + "/inactive?notify=false",
+                    null, true, null);
+            Log.i(TAG, "connect self inactive http " + code);
+            dump();
+        } catch (Throwable e) {
+            Log.w(TAG, "connect self inactive: " + e);
+        }
+    }
+
+    private void republishLocalIfNeeded() {
+        if (!selfActive || !selfPlayerSupported || lastLocalUri == null || lastLocalUri.isEmpty()) return;
+        PlayerService ps = PlayerService.instance;
+        if (ps == null || ps.track == null) return;
+        long pos = ps.positionMs();
+        long dur = ps.duration();
+        boolean paused = !ps.playing;
+        publishLocalState(lastLocalTrack != null ? lastLocalTrack : ps.track, lastLocalUri,
+                pos, dur, paused, ps.shuffle, ps.repeat);
     }
 
     // ------------------------------------------------------------------ команды
@@ -374,43 +689,51 @@ final class SpicyConnect {
 
     /** Возвращает HTTP-код; тело (если нужно) — в {@code out}. */
     private int http(String method, String url, String body, boolean withConnId, StringBuilder out) throws Exception {
+        if (url == null || !url.startsWith("https://")) throw new IOException("unsafe url");
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestMethod(method);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(20000);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("Accept", "application/json");
-        if (!"https://clienttoken.spotify.com".equals(baseOf(url)) && !url.startsWith("https://apresolve.")) {
-            c.setRequestProperty("Authorization", "Bearer " + stripBearer(token));
-            if (clientToken != null && !clientToken.isEmpty()) c.setRequestProperty("client-token", clientToken);
-            c.setRequestProperty("App-Platform", APP_PLATFORM);
-            c.setRequestProperty("Spotify-App-Version", APP_VERSION);
-        }
-        if (withConnId && connectionId != null && !connectionId.isEmpty()) {
-            c.setRequestProperty("X-Spotify-Connection-Id", connectionId);
-        }
-        if (body != null) {
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json");
-            byte[] data = body.getBytes(StandardCharsets.UTF_8);
-            c.setFixedLengthStreamingMode(data.length);
-            try (OutputStream os = c.getOutputStream()) { os.write(data); }
-        }
-        int code = c.getResponseCode();
-        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
-        String text = "";
-        if (is != null) {
-            try (InputStream in = is) {
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-                text = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        try {
+            c.setRequestMethod(method);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            boolean sendAuth = !"https://clienttoken.spotify.com".equals(baseOf(url)) && !url.startsWith("https://apresolve.");
+            // Не пересылаем Authorization/client-token при редиректах на чужой домен
+            c.setInstanceFollowRedirects(!sendAuth);
+            c.setRequestProperty("Accept", "application/json");
+            if (sendAuth) {
+                c.setRequestProperty("Authorization", "Bearer " + stripBearer(token));
+                if (clientToken != null && !clientToken.isEmpty()) c.setRequestProperty("client-token", clientToken);
+                c.setRequestProperty("App-Platform", APP_PLATFORM);
+                c.setRequestProperty("Spotify-App-Version", APP_VERSION);
             }
+            if (withConnId && connectionId != null && !connectionId.isEmpty()) {
+                c.setRequestProperty("X-Spotify-Connection-Id", connectionId);
+            }
+            if (body != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                byte[] data = body.getBytes(StandardCharsets.UTF_8);
+                c.setFixedLengthStreamingMode(data.length);
+                try (OutputStream os = c.getOutputStream()) { os.write(data); }
+            }
+            int code = c.getResponseCode();
+            InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String text = "";
+            if (is != null) {
+                try (InputStream in = is) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0 && bo.size() < 4 * 1024 * 1024) {
+                        bo.write(buf, 0, Math.min(n, 4 * 1024 * 1024 - bo.size()));
+                    }
+                    text = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                }
+            }
+            if (out != null) out.append(text);
+            return code;
+        } finally {
+            c.disconnect();
         }
-        if (out != null) out.append(text);
-        c.disconnect();
-        return code;
     }
 
     private static String baseOf(String url) {
@@ -483,39 +806,87 @@ final class SpicyConnect {
         Log.i(TAG, "connect client-token ok (" + clientToken.length() + " chars, ttl " + ttl + "s)");
     }
 
-    // ------------------------------------------------------------------ регистрация наблюдателя
+    // ------------------------------------------------------------------ регистрация устройства / наблюдателя
 
     private void registerAsync() {
+        final Ws owner = ws;
+        final String cid = connectionId;
+        if (owner == null || cid == null || cid.isEmpty()) return;
         new Thread(() -> {
             try {
+                // 1) Регистрируемся как полноценное устройство Spotify Connect на телефоне (работает автономно без ПК)
+                long now = System.currentTimeMillis();
+                JSONObject dev = new JSONObject();
+                dev.put("device_info", buildPlayerDeviceInfo());
+                dev.put("player_state", buildIdlePlayerState(now));
                 JSONObject body = new JSONObject();
                 body.put("member_type", "CONNECT_STATE");
-                JSONObject dev = new JSONObject();
-                JSONObject info = new JSONObject();
-                JSONObject caps = new JSONObject();
-                caps.put("can_be_player", false);
-                caps.put("hidden", true);
-                caps.put("needs_full_player_state", true);
-                info.put("capabilities", caps);
-                dev.put("device_info", info);
+                body.put("is_active", false);
+                body.put("put_state_reason", "NEW_DEVICE");
+                body.put("client_side_timestamp", now);
                 body.put("device", dev);
+
                 StringBuilder out = new StringBuilder();
-                int code = http("PUT", spclientBase() + "/connect-state/v1/devices/" + observerId, body.toString(), true, out);
+                int code = http("PUT", spclientBase() + "/connect-state/v1/devices/" + deviceId, body.toString(), true, out);
+                if (ws != owner || owner.closing || !cid.equals(connectionId)) return;
                 if (code == 200) {
+                    selfPlayerSupported = true;
+                    selfError = "";
                     registered = true;
                     lastError = "";
-                    Log.i(TAG, "connect registered as " + observerId);
+                    Log.i(TAG, "connect registered as self-player " + deviceId + " (" + deviceDisplayName() + ")");
                     if (out.length() > 0) {
                         try { parseCluster(new JSONObject(out.toString())); } catch (Throwable ignored) {}
+                    } else {
+                        dump();
                     }
-                    status("подключено");
+                    status("подключено (автономно на телефоне)");
+                    republishLocalIfNeeded();
+                    return;
+                }
+                if (code == 401) {
+                    registered = false;
+                    lastError = "register http 401";
+                    Log.w(TAG, "connect register 401 -> token refresh");
+                    status("обновляю вход в Spotify…");
+                    requestTokenRefresh();
+                    return;
+                }
+                selfPlayerSupported = false;
+                selfError = "register http " + code + " " + shortOut(out);
+                Log.w(TAG, "connect self-player register failed (" + selfError + ") -> fallback observer");
+
+                // 2) Фолбэк: скрытый наблюдатель hobs_<id> (управление внешними устройствами, например ПК)
+                JSONObject obsBody = new JSONObject();
+                obsBody.put("member_type", "CONNECT_STATE");
+                JSONObject obsDev = new JSONObject();
+                JSONObject obsInfo = new JSONObject();
+                JSONObject obsCaps = new JSONObject();
+                obsCaps.put("can_be_player", false);
+                obsCaps.put("hidden", true);
+                obsCaps.put("needs_full_player_state", true);
+                obsInfo.put("capabilities", obsCaps);
+                obsDev.put("device_info", obsInfo);
+                obsBody.put("device", obsDev);
+                StringBuilder out2 = new StringBuilder();
+                int code2 = http("PUT", spclientBase() + "/connect-state/v1/devices/" + observerId, obsBody.toString(), true, out2);
+                if (ws != owner || owner.closing || !cid.equals(connectionId)) return;
+                if (code2 == 200) {
+                    registered = true;
+                    lastError = "";
+                    Log.i(TAG, "connect registered as observer " + observerId);
+                    if (out2.length() > 0) {
+                        try { parseCluster(new JSONObject(out2.toString())); } catch (Throwable ignored) {}
+                    }
+                    status("подключено (режим пульта)");
                 } else {
                     registered = false;
-                    lastError = "register http " + code;
-                    Log.w(TAG, "connect register http " + code + " " + shortOut(out));
-                    status("ошибка регистрации " + code);
+                    lastError = "register http " + code2;
+                    Log.w(TAG, "connect observer register http " + code2 + " " + shortOut(out2));
+                    status("ошибка регистрации " + code2);
                 }
             } catch (Throwable e) {
+                if (ws != owner || owner.closing) return;
                 registered = false;
                 lastError = "register: " + e;
                 Log.w(TAG, "connect register: " + e);
@@ -535,6 +906,11 @@ final class SpicyConnect {
         if (c == null) return;
         try {
             activeDeviceId = c.optString("active_device_id", "");
+            if (selfActive && !activeDeviceId.isEmpty() && !activeDeviceId.equals(deviceId)) {
+                // Воспроизведение перехватило другое устройство (например, ПК)
+                selfActive = false;
+                startedPlayingAt = 0L;
+            }
             List<Device> list = new ArrayList<>();
             JSONObject devs = c.optJSONObject("devices");
             if (devs != null) {
@@ -599,7 +975,13 @@ final class SpicyConnect {
             StringBuilder b = new StringBuilder();
             b.append("connection=").append(connectionId.isEmpty() ? "—" : "ok")
                     .append(" registered=").append(registered)
+                    .append(" self_supported=").append(selfPlayerSupported)
+                    .append(" self_active=").append(selfActive)
+                    .append(" target=").append(target().isEmpty() ? "auto" : target())
                     .append(" active=").append(activeDeviceId).append('\n');
+            if (selfError != null && !selfError.isEmpty()) {
+                b.append("self_err=").append(selfError).append('\n');
+            }
             for (Device d : devices) {
                 b.append("device ").append(d.id).append(" | ").append(d.title()).append(" | ").append(d.type)
                         .append(" | active=").append(d.active).append(" controllable=").append(d.controllable).append('\n');
@@ -653,6 +1035,12 @@ final class SpicyConnect {
                     if (!closing && ws == this) {
                         Log.w(TAG, "connect ws: " + e);
                         lastError = "ws: " + e;
+                        String em = e.getMessage() == null ? "" : e.getMessage();
+                        // При перманентном 401/403 ждём обновления токена, а не долбим сервер
+                        if (em.contains(" 401") || em.contains(" 403")) {
+                            if (em.contains(" 401")) requestTokenRefresh();
+                            break;
+                        }
                     }
                 } finally {
                     if (ws == this) {
@@ -681,11 +1069,21 @@ final class SpicyConnect {
             ensureClientToken();
             SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
             java.net.Socket raw = new java.net.Socket();
-            raw.connect(new java.net.InetSocketAddress(dealerHost, 443), 10_000);
-            SSLSocket s = (SSLSocket) f.createSocket(raw, dealerHost, 443, true);
-            s.setSoTimeout(70_000);
-            s.startHandshake();
-            sock = s;
+            SSLSocket s = null;
+            try {
+                raw.connect(new java.net.InetSocketAddress(dealerHost, 443), 10_000);
+                s = (SSLSocket) f.createSocket(raw, dealerHost, 443, true);
+                s.setSoTimeout(70_000);
+                // Обязательная проверка hostname для защиты access_token от MITM
+                javax.net.ssl.SSLParameters sp = s.getSSLParameters();
+                sp.setEndpointIdentificationAlgorithm("HTTPS");
+                s.setSSLParameters(sp);
+                s.startHandshake();
+                sock = s;
+            } catch (Exception ex) {
+                try { if (s != null) s.close(); else raw.close(); } catch (Throwable ignored) {}
+                throw ex;
+            }
             InputStream in = s.getInputStream();
             OutputStream o = s.getOutputStream();
             out = o;
@@ -722,6 +1120,7 @@ final class SpicyConnect {
                 }
             }
             Log.i(TAG, "connect ws open " + dealerHost + (connectionId.isEmpty() ? "" : " (connection-id from headers)"));
+            if (closing || ws != this) return;
             startPing();
             if (!connectionId.isEmpty()) registerAsync();
         }
@@ -763,7 +1162,7 @@ final class SpicyConnect {
                     len = 0;
                     for (byte v : e) len = (len << 8) | (v & 0xff);
                 }
-                if (len > 8 * 1024 * 1024) throw new IOException("frame too big: " + len);
+                if (len < 0 || len > 8 * 1024 * 1024) throw new IOException("frame too big: " + len);
                 byte[] mask = masked ? readFully(in, 4) : null;
                 byte[] payload = readFully(in, (int) len);
                 if (masked && payload != null) {
@@ -776,7 +1175,12 @@ final class SpicyConnect {
                 } else if (op == 10) { // pong
                     // ignore
                 } else if (op == 1 || op == 0) {
-                    if (payload != null) frag.write(payload);
+                    if (payload != null) {
+                        if (frag.size() + payload.length > 8 * 1024 * 1024) {
+                            throw new IOException("fragmented frame too big");
+                        }
+                        frag.write(payload);
+                    }
                     if (fin) {
                         String text = new String(frag.toByteArray(), StandardCharsets.UTF_8);
                         frag.reset();
@@ -861,10 +1265,72 @@ final class SpicyConnect {
                     }
                 }
             } else if ("request".equals(type)) {
-                Log.i(TAG, "connect dealer request: " + (text.length() > 200 ? text.substring(0, 200) + "…" : text));
+                handleDealerRequest(o);
             }
         } catch (Throwable e) {
             Log.w(TAG, "connect message: " + e);
+        }
+    }
+
+    /** Обработка входящей команды Connect (pause/resume/next/prev/seek с другого устройства Spotify). */
+    private void handleDealerRequest(JSONObject req) {
+        String key = req.optString("key", "");
+        boolean ok = false;
+        try {
+            JSONObject pl = req.optJSONObject("payload");
+            String comp = pl == null ? "" : pl.optString("compressed", "");
+            if (!comp.isEmpty()) {
+                byte[] raw = Base64.decode(comp, Base64.DEFAULT);
+                JSONObject hs = req.optJSONObject("headers");
+                String enc = hs == null ? "" : hs.optString("Transfer-Encoding", "");
+                if (enc.isEmpty() && hs != null) enc = hs.optString("transfer-encoding", "");
+                if (enc.toLowerCase(Locale.US).contains("gzip") || (raw.length >= 2 && (raw[0] & 0xff) == 0x1f && (raw[1] & 0xff) == 0x8b)) {
+                    try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(raw));
+                         ByteArrayOutputStream bo = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = gz.read(buf)) > 0 && bo.size() < 262_144) {
+                            bo.write(buf, 0, Math.min(n, 262_144 - bo.size()));
+                        }
+                        raw = bo.toByteArray();
+                    }
+                }
+                JSONObject body = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                JSONObject cmd = body.optJSONObject("command");
+                String ep = cmd == null ? "" : cmd.optString("endpoint", "");
+                Log.i(TAG, "connect dealer cmd: " + ep);
+                if ("pause".equals(ep)) {
+                    mainHandler.post(() -> { if (PlayerService.instance != null) PlayerService.instance.setPlaying(false); });
+                    ok = true;
+                } else if ("resume".equals(ep)) {
+                    mainHandler.post(() -> { if (PlayerService.instance != null) PlayerService.instance.setPlaying(true); });
+                    ok = true;
+                } else if ("skip_next".equals(ep)) {
+                    mainHandler.post(() -> { if (PlayerService.instance != null) PlayerService.instance.next(false); });
+                    ok = true;
+                } else if ("skip_prev".equals(ep)) {
+                    mainHandler.post(() -> { if (PlayerService.instance != null) PlayerService.instance.prev(); });
+                    ok = true;
+                } else if ("seek_to".equals(ep)) {
+                    final long pos = cmd.optLong("value", 0);
+                    mainHandler.post(() -> { if (PlayerService.instance != null) PlayerService.instance.seek(pos); });
+                    ok = true;
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "connect dealer request: " + e);
+        }
+        if (!key.isEmpty()) {
+            try {
+                Ws w = ws;
+                if (w != null) {
+                    JSONObject rep = new JSONObject();
+                    rep.put("type", "reply");
+                    rep.put("key", key);
+                    rep.put("payload", new JSONObject().put("success", ok));
+                    w.send(rep.toString());
+                }
+            } catch (Throwable ignored) {}
         }
     }
 }

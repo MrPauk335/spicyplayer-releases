@@ -74,6 +74,21 @@ public final class LocalLibrary {
         return n;
     }
 
+    /** Проверяет по magic bytes, является ли файл MP3 (ID3 или MPEG frame sync), а не MP4/M4A. */
+    private static boolean isMp3File(File f) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] h = new byte[12];
+            int n = in.read(h);
+            if (n < 3) return false;
+            // MP4/M4A содержит 'ftyp' по смещению 4..7
+            if (n >= 8 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') return false;
+            if (h[0] == 'I' && h[1] == 'D' && h[2] == '3') return true;
+            return (h[0] & 0xFF) == 0xFF && (h[1] & 0xE0) == 0xE0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Экспорт скачанного трека в публичную папку Music/SpicyPlayer (через MediaStore на Android 10+),
      * чтобы его сразу видели сторонние плееры вроде AIMP, Poweramp, VLC.
@@ -82,9 +97,12 @@ public final class LocalLibrary {
         if (c == null || t == null || t.id == null) return false;
         File src = fileFor(c, t.id);
         if (src == null) return false;
+        boolean mp3 = isMp3File(src);
+        String ext = mp3 ? ".mp3" : ".m4a";
+        String mime = mp3 ? "audio/mpeg" : "audio/mp4";
         String safeArtist = sanitizeFileName(t.artists == null || t.artists.isEmpty() ? "Unknown" : t.artists);
         String safeTitle = sanitizeFileName(t.title == null || t.title.isEmpty() ? t.id : t.title);
-        String displayName = safeArtist + " - " + safeTitle + ".m4a";
+        String displayName = safeArtist + " - " + safeTitle + ext;
         try {
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 android.content.ContentResolver cr = c.getApplicationContext().getContentResolver();
@@ -100,7 +118,7 @@ public final class LocalLibrary {
                 } catch (Throwable ignored) {}
                 android.content.ContentValues cv = new android.content.ContentValues();
                 cv.put(android.provider.MediaStore.Audio.Media.DISPLAY_NAME, displayName);
-                cv.put(android.provider.MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
+                cv.put(android.provider.MediaStore.Audio.Media.MIME_TYPE, mime);
                 cv.put(android.provider.MediaStore.Audio.Media.TITLE, t.title == null ? safeTitle : t.title);
                 cv.put(android.provider.MediaStore.Audio.Media.ARTIST, t.artists == null ? safeArtist : t.artists);
                 if (t.album != null && !t.album.isEmpty()) {
@@ -130,7 +148,7 @@ public final class LocalLibrary {
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
                 android.media.MediaScannerConnection.scanFile(c.getApplicationContext(),
-                        new String[]{dst.getAbsolutePath()}, new String[]{"audio/mp4"}, null);
+                        new String[]{dst.getAbsolutePath()}, new String[]{mime}, null);
                 return true;
             }
         } catch (Throwable e) {

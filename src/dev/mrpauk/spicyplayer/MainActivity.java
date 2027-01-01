@@ -79,6 +79,15 @@ public class MainActivity extends Activity {
     private boolean autoSyncRunning = false;
     private boolean loginMode = false;
     private long lastAuthReloadMs = 0;
+    /** Фоновое (без UI) обновление токена Spotify через скрытый WebView. */
+    private volatile boolean tokenRefreshPending = false;
+    private long lastSilentRefreshMs = 0;
+    /** Скрытый WebView хотя бы раз догрузил страницу Spotify (чтобы не предлагать вход, пока токен ещё едет). */
+    /** Последний гостевой токен из /api/token (отсеивается и в Bridge.onToken из заголовков Authorization). */
+    private volatile String lastGuestToken = "";
+    private volatile boolean authPageLoaded = false;
+    private static final String SILENT_URL = "https://open.spotify.com/";
+    private static final long TOKEN_FRESH_MS = 25 * 60_000L;
 
     private int tab = 0;
     private int initialSettingsTab = 0;
@@ -258,7 +267,23 @@ public class MainActivity extends Activity {
         ui.postDelayed(() -> Updater.check(this, false), 5000);
         // Спрашиваем пользователя (1 раз на новый набор), нужно ли скачать треки из плейлистов и рекомендаций
         ui.postDelayed(this::checkDownloadPromptOnStart, 2800);
+        // Один раз мягко предлагаем войти в Spotify (можно отказаться; вход всегда доступен в Настройках)
+        ui.postDelayed(this::maybeOfferLoginOnStart, 4500);
+        // Тихий присмотр за токеном Spotify: обновляем в фоне, не показывая экран входа
+        ui.postDelayed(tokenKeeper, 5 * 60_000L);
     }
+
+    /** Периодическая фоновая проверка свежести токена Spotify (раз в 10 минут, пока жив процесс). */
+    private final Runnable tokenKeeper = new Runnable() {
+        @Override public void run() {
+            try {
+                if (isOnline() && !loginMode && ((authToken == null || authToken.isEmpty()) || tokenAgeMs() > TOKEN_FRESH_MS)) {
+                    silentRefreshToken(false);
+                }
+            } catch (Throwable ignored) {}
+            ui.postDelayed(this, 10 * 60_000L);
+        }
+    };
 
     private void handleDeepLink(Intent intent) {
         if (intent == null) return;
@@ -271,7 +296,6 @@ public class MainActivity extends Activity {
             if (code != null && !code.trim().isEmpty() && social != null) {
                 social.joinByCode(code.trim());
                 showTab(3);
-                toast("Подключаюсь к совместному прослушиванию…");
             }
         }
     }
@@ -293,6 +317,8 @@ public class MainActivity extends Activity {
         setIntent(intent);
         handleProbeUrl(intent);
         handleDeepLink(intent);
+        // отладочный триггер: adb ... --ez refresh_token true — тихое обновление токена в фоне
+        if (intent != null && intent.getBooleanExtra("refresh_token", false)) silentRefreshToken(true);
     }
 
     private void applyInsets() {
@@ -361,13 +387,9 @@ public class MainActivity extends Activity {
         if (tab == 2) library.refresh();
         if (tab == 3 && friends != null) friends.refresh();
         if (sync != null && sync.view.getVisibility() == View.VISIBLE) sync.refresh();
-        // Если интернет вернулся, а токена ещё нет — тихо обновляем скрытый WebView в фоне
-        if (authToken.isEmpty() && isOnline()) {
-            long now = android.os.SystemClock.uptimeMillis();
-            if (now - lastAuthReloadMs > 15000) {
-                lastAuthReloadMs = now;
-                try { authWeb.loadUrl(START_URL); } catch (Throwable ignored) {}
-            }
+        // Если токена нет или он вот-вот истечёт — тихо обновляем его в фоне (без окна входа)
+        if (isOnline() && ((authToken == null || authToken.isEmpty()) || tokenAgeMs() > TOKEN_FRESH_MS)) {
+            silentRefreshToken(false);
         }
     }
 
@@ -385,7 +407,11 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         if (loginMode) { hideLogin(); return; }
         if (lyrics != null && lyrics.isVisible()) { closeLyrics(); return; }
-        if (player != null && player.isVisible()) { hidePlayer(); return; }
+        if (player != null && player.isVisible()) {
+            if (player.isQueueOpen()) { player.hideQueue(); return; }
+            hidePlayer();
+            return;
+        }
         if (sync != null && sync.view.getVisibility() == View.VISIBLE) { sync.view.setVisibility(View.GONE); return; }
         if (openPage != null) { closePage(); return; }
         if (openFriendPage != null) { closeFriendProfile(); return; }
@@ -398,6 +424,7 @@ public class MainActivity extends Activity {
             try { remote.removeListener(remoteListener); remote.stop(); } catch (Throwable ignored) {}
         }
         if (social != null && friends != null) social.removeListener(friends);
+        try { SpicyConnect.get(this).setTokenRefreshCallback(null); } catch (Throwable ignored) {}
         if (authWeb != null) {
             try { authWeb.loadUrl("about:blank"); authWeb.destroy(); } catch (Throwable ignored) {}
         }
@@ -426,13 +453,14 @@ public class MainActivity extends Activity {
 
     void retryConnect() {
         if (!isOnline()) {
-            toast("Интернета всё ещё нет — слушай треки с устройства");
+            toast(LocalLibrary.count(this) > 0
+                    ? "Интернета всё ещё нет — можно слушать скачанные треки"
+                    : "Интернета всё ещё нет и пока нет скачанных треков");
             refreshHome();
             return;
         }
-        toast("Подключаемся к Spotify…");
         lastAuthReloadMs = android.os.SystemClock.uptimeMillis();
-        try { authWeb.loadUrl(START_URL); } catch (Throwable ignored) {}
+        silentRefreshToken(true);
         refreshHome();
     }
 
@@ -506,7 +534,6 @@ public class MainActivity extends Activity {
             }, "sp-avatar").start();
         } else if (requestCode == REQ_BACKUP_RESTORE && resultCode == RESULT_OK && data != null && data.getData() != null) {
             final android.net.Uri uri = data.getData();
-            toast("Восстанавливаю профиль…");
             new Thread(() -> {
                 try {
                     java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
@@ -583,12 +610,16 @@ public class MainActivity extends Activity {
             "  window.fetch = function(input, init) {" +
             "    try {" +
             "      var url = (typeof input === 'string') ? input : ((input && input.url) || '');" +
-            "      if (/api-partner\\.spotify\\.com|api\\.spotify\\.com/.test(url)) {" +
+            "      if (/api-partner\\.spotify\\.com|api\\.spotify\\.com|spclient\\.spotify\\.com/.test(url)) {" +
             "        var auth = '';" +
             "        try { var h = (init && init.headers) || (input && input.headers);" +
             "          if (h) { if (typeof h.get === 'function') auth = h.get('Authorization') || h.get('authorization') || '';" +
-            "                   else auth = h['Authorization'] || h['authorization'] || ''; } } catch (e) {}" +
-            "        if (auth && window.Spicy && window.Spicy.onToken) window.Spicy.onToken(auth);" +
+            "                   else if (Array.isArray(h)) { for (var hi = 0; hi < h.length; hi++) { if (String(h[hi][0]).toLowerCase() === 'authorization') auth = h[hi][1]; } }" +
+            "                   else { for (var hk in h) { if (String(hk).toLowerCase() === 'authorization') auth = h[hk]; } } } } catch (e) {}" +
+            "        if (auth && window.Spicy && window.Spicy.onToken && auth !== window.__spLastAuth) {" +
+            "          window.__spLastAuth = auth; window.Spicy.onToken(auth);" +
+            "          if (window.Spicy.onUrl) window.Spicy.onUrl('auth-capture ' + url.split('?')[0]);" +
+            "        }" +
             "      }" +
             "      if (/pathfinder/.test(url)) {" +
             "        try { var b = init && init.body;" +
@@ -601,7 +632,7 @@ public class MainActivity extends Activity {
             "      if (/spclient|presence-view|guc-spclient|api\\.spotify\\.com/.test(url) && window.Spicy && window.Spicy.onUrl) window.Spicy.onUrl(url);" +
             "      if (/api\\/token|get_access_token/.test(url) && window.Spicy && window.Spicy.onWebToken) {" +
             "        var p = of.apply(this, arguments);" +
-            "        try { if (p && p.then) p.then(function(res){ try { res.clone().json().then(function(j){ var t = j && (j.accessToken || j.access_token); if (t) window.Spicy.onWebToken(t); }); } catch (e) {} }); } catch (e) {}" +
+            "        try { if (p && p.then) p.then(function(res){ try { res.clone().json().then(function(j){ var t = j && (j.accessToken || j.access_token); if (t) window.Spicy.onWebToken(t, !!(j && j.isAnonymous)); }); } catch (e) {} }); } catch (e) {}" +
             "        return p;" +
             "      }" +
             "    } catch (e) {}" +
@@ -611,7 +642,7 @@ public class MainActivity extends Activity {
             "    var XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send, XH = XMLHttpRequest.prototype.setRequestHeader;" +
             "    XMLHttpRequest.prototype.open = function(m, u) { this.__u = u || ''; return XO.apply(this, arguments); };" +
             "    XMLHttpRequest.prototype.setRequestHeader = function(k, v) {" +
-            "      try { if (/authorization/i.test(k) && /api-partner\\.spotify\\.com|api\\.spotify\\.com/.test(this.__u) && window.Spicy && window.Spicy.onToken) window.Spicy.onToken(v); } catch (e) {}" +
+            "      try { if (/authorization/i.test(k) && /api-partner\\.spotify\\.com|api\\.spotify\\.com|spclient\\.spotify\\.com/.test(this.__u) && window.Spicy && window.Spicy.onToken) window.Spicy.onToken(v); } catch (e) {}" +
             "      return XH.apply(this, arguments);" +
             "    };" +
             "    XMLHttpRequest.prototype.send = function(body) {" +
@@ -623,7 +654,7 @@ public class MainActivity extends Activity {
             "        }" +
             "        if (/spclient|presence-view|api\\.spotify\\.com|api\\/token/.test(u) && window.Spicy && window.Spicy.onUrl) window.Spicy.onUrl(u);" +
             "        if (/api\\/token|get_access_token/.test(u)) {" +
-            "          this.addEventListener('load', function(){ try { var j = JSON.parse(this.responseText); var t = j && (j.accessToken || j.access_token); if (t && window.Spicy && window.Spicy.onWebToken) window.Spicy.onWebToken(t); } catch (e) {} });" +
+            "          this.addEventListener('load', function(){ try { var j = JSON.parse(this.responseText); var t = j && (j.accessToken || j.access_token); if (t && window.Spicy && window.Spicy.onWebToken) window.Spicy.onWebToken(t, !!(j && j.isAnonymous)); } catch (e) {} });" +
             "        }" +
             "      } catch (e) {}" +
             "      return XS.apply(this, arguments);" +
@@ -729,6 +760,9 @@ public class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView view, String url) {
                 Log.i(TAG, "auth page " + url);
+                if (url != null && (url.startsWith("https://open.spotify.com") || url.startsWith("https://accounts.spotify.com"))) {
+                    authPageLoaded = true;
+                }
                 web.evaluateJavascript(HOOK_JS, null);
                 web.evaluateJavascript(CONNECT_JS, null);
             }
@@ -738,7 +772,7 @@ public class MainActivity extends Activity {
                     if (loginMode) {
                         runOnUiThread(() -> {
                             hideLogin();
-                            toast("Нет подключения к Spotify — работаем оффлайн");
+                            toast("Не удалось открыть страницу Spotify — проверь интернет или VPN");
                         });
                     }
                 }
@@ -752,6 +786,7 @@ public class MainActivity extends Activity {
         });
         if (isOnline()) {
             lastAuthReloadMs = android.os.SystemClock.uptimeMillis();
+            lastSilentRefreshMs = lastAuthReloadMs;
             web.loadUrl(START_URL);
         }
         return web;
@@ -776,7 +811,7 @@ public class MainActivity extends Activity {
         title.setPadding(dp(6), 0, dp(8), 0);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView offlineBtn = UiKit.tv(this, "Оффлайн", 13f, UiKit.TEXT, Fonts.uiBold());
+        TextView offlineBtn = UiKit.tv(this, "Закрыть", 13f, UiKit.TEXT, Fonts.uiBold());
         offlineBtn.setBackground(UiKit.gd(this, UiKit.CARD, 16f));
         offlineBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
         offlineBtn.setClickable(true);
@@ -792,14 +827,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void onToken(String auth) {
             if (auth == null || auth.length() < 20) return;
-            final boolean changed = !auth.equals(authToken);
-            authToken = auth;
-            if (changed) {
-                Log.i(TAG, "token captured (" + auth.length() + " chars)");
-                cacheAuthToken(auth);
-                exportToken(auth);
-                runOnUiThread(MainActivity.this::onTokenReady);
+            String bearer = normalizeBearer(auth.trim());
+            String guest = lastGuestToken;
+            if (!guest.isEmpty() && bearer.equals(guest)) {
+                return;
             }
+            adoptAuthToken(bearer, "header");
         }
         @JavascriptInterface
         public void onOp(String op, String hash, String body) {
@@ -834,21 +867,55 @@ public class MainActivity extends Activity {
 
         /** Токен веб-плеера из open.spotify.com/api/token — им берём текст из Spotify color-lyrics и (при отсутствии) pathfinder. */
         @JavascriptInterface
-        public void onWebToken(String t) {
+        public void onWebToken(String t, boolean anonymous) {
             if (t == null || t.length() < 20) return;
             if (!t.equals(webToken)) {
                 webToken = t;
-                Log.i(TAG, "web token captured (" + t.length() + " chars)");
+                Log.i(TAG, "web token captured (" + t.length() + " chars" + (anonymous ? ", guest" : "") + ")");
             }
-            if (authToken == null || authToken.isEmpty()) {
-                String bearer = t.startsWith("Bearer ") ? t : ("Bearer " + t);
-                authToken = bearer;
-                cacheAuthToken(bearer);
-                exportToken(bearer);
-                Log.i(TAG, "web token promoted to authToken");
-                runOnUiThread(MainActivity.this::onTokenReady);
+            if (anonymous) {
+                // гостевой токен веб-плеера (без входа) не даёт доступа к аккаунту Spotify —
+                // запоминаем его, чтобы хук Authorization в onToken() не принял тот же Bearer.
+                lastGuestToken = normalizeBearer(t);
+                tokenRefreshPending = false;
+                return;
             }
+            lastGuestToken = "";
+            adoptAuthToken(normalizeBearer(t), "web");
         }
+    }
+
+    private static String normalizeBearer(String t) {
+        if (t == null) return "";
+        String s = t.trim();
+        if (s.length() < 20) return "";
+        if (!s.regionMatches(true, 0, "Bearer ", 0, 7)) s = "Bearer " + s;
+        return s;
+    }
+
+    /**
+     * Принять токен Spotify (из заголовка запросов веб-плеера или /api/token):
+     * обновляем authToken, кэш и переподключаем сервисы (Connect, синк, поиск).
+     */
+    private synchronized void adoptAuthToken(String bearer, String source) {
+        if (bearer == null || bearer.length() < 27) return;
+        boolean changed = !bearer.equals(authToken);
+        boolean wasPending = tokenRefreshPending;
+        if (changed) {
+            authToken = bearer;
+            tokenRefreshPending = false;
+            Log.i(TAG, "token adopted (" + source + ", " + bearer.length() + " chars)");
+            cacheAuthToken(bearer);
+            exportToken(bearer);
+        } else if (wasPending) {
+            // фоновое обновление подтвердило, что текущий токен ещё жив — продлеваем отметку свежести
+            tokenRefreshPending = false;
+            Log.i(TAG, "token refresh confirmed (" + source + ")");
+            cacheAuthToken(bearer);
+        } else {
+            return;
+        }
+        runOnUiThread(MainActivity.this::onTokenReady);
     }
 
     private final java.util.Set<String> seenUrls = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
@@ -868,20 +935,34 @@ public class MainActivity extends Activity {
 
     private void cacheAuthToken(String auth) {
         try {
-            getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE).edit()
-                    .putString("token", auth == null ? "" : auth)
-                    .putLong("at", System.currentTimeMillis())
-                    .apply();
+            boolean has = auth != null && !auth.isEmpty();
+            android.content.SharedPreferences.Editor ed = getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE).edit()
+                    .putString("token", has ? auth : "")
+                    .putLong("at", System.currentTimeMillis());
+            if (has) ed.putBoolean("ever", true);
+            ed.apply();
         } catch (Throwable ignored) {}
+    }
+
+    /** Был ли вход в Spotify когда-либо (чтобы не дёргать скрытый WebView в фоне, если вход не использовался). */
+    private boolean everHadToken() {
+        try {
+            return getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE).getBoolean("ever", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void restoreCachedAuthToken() {
         try {
+            SpicyConnect sc = SpicyConnect.get(this);
+            sc.setTokenRefreshCallback(() -> runOnUiThread(() -> silentRefreshToken(true)));
             android.content.SharedPreferences sp = getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE);
             String t = sp.getString("token", "");
             long at = sp.getLong("at", 0);
             if (!t.isEmpty() && System.currentTimeMillis() - at < 45 * 60_000L) {
                 authToken = t;
+                sc.start(t);
             }
         } catch (Throwable ignored) {}
     }
@@ -894,6 +975,7 @@ public class MainActivity extends Activity {
         if (home != null) home.refresh();
         if (search != null) search.onTokenReady();
         if (sync != null) sync.onTokenReady();
+        if (settings != null) settings.refresh();
         // Если пользователь открывал плейлист/микс и его кинуло на вход — сразу открываем его!
         final SpotifySync.Entity pending = pendingSpotifyPlaylist;
         if (pending != null) {
@@ -938,8 +1020,12 @@ public class MainActivity extends Activity {
         ArtistPreloader.prefetchTopArtists(this, authToken, () -> runOnUiThread(() -> {
             if (friends != null) friends.refresh();
         }));
-        // Spotify Connect: держим соединение с dealer и список устройств для «На ПК»
-        try { SpicyConnect.get(this).start(authToken); } catch (Throwable e) { Log.w(TAG, "connect start: " + e); }
+        // Spotify Connect: держим соединение с dealer для автономной синхронизации на телефоне и управления ПК
+        try {
+            SpicyConnect sc = SpicyConnect.get(this);
+            sc.setTokenRefreshCallback(() -> runOnUiThread(() -> silentRefreshToken(true)));
+            sc.start(authToken);
+        } catch (Throwable e) { Log.w(TAG, "connect start: " + e); }
     }
 
     void showLogin() {
@@ -949,24 +1035,98 @@ public class MainActivity extends Activity {
         }
         if (loginMode) return;
         loginMode = true;
+        tokenRefreshPending = false;
         try { authWeb.loadUrl(START_URL); } catch (Throwable ignored) {}
         root.bringChildToFront(loginOverlay);
-        toast("Войдите в Spotify, чтобы искать музыку");
     }
 
     void hideLogin() {
         if (!loginMode) return;
         loginMode = false;
         root.bringChildToFront(contentView);
+        // после ручного входа/выхода из окна входа возвращаемся к тихому присмотру за токеном
+        if (isOnline() && ((authToken == null || authToken.isEmpty()) || tokenAgeMs() > TOKEN_FRESH_MS)) {
+            silentRefreshToken(false);
+        }
     }
 
     void onTokenExpired() {
         authToken = "";
         cacheAuthToken("");
         try { SpicyConnect.get(this).stop(); } catch (Throwable ignored) {}
-        if (isOnline()) {
-            try { authWeb.loadUrl(START_URL); } catch (Throwable ignored) {}
+        tokenRefreshPending = false;
+        if (isOnline()) silentRefreshToken(true);
+    }
+
+    /** Возраст токена Spotify по отметке времени в кэше (мс). */
+    private long tokenAgeMs() {
+        try {
+            long at = getSharedPreferences("sp_spotify_auth", Context.MODE_PRIVATE).getLong("at", 0);
+            return at <= 0 ? Long.MAX_VALUE : Math.max(0, System.currentTimeMillis() - at);
+        } catch (Throwable ignored) {
+            return Long.MAX_VALUE;
         }
+    }
+
+    /**
+     * Тихое обновление токена Spotify в фоне: скрытый WebView (он и так лежит под контентом) открывает
+     * open.spotify.com, веб-плеер по сохранённой сессии сам запрашивает /api/token, а хук onWebToken
+     * принимает новый токен. Окно входа при этом не показывается.
+     */
+    private void silentRefreshToken(boolean force) {
+        if (!isOnline() || loginMode || authWeb == null) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        boolean empty = authToken == null || authToken.isEmpty();
+        if (empty && !force && !everHadToken()) return;
+        long minGap = empty ? (force ? 8000L : 180_000L) : (force ? 8000L : 45_000L);
+        if (tokenRefreshPending && !force) return;
+        if (now - lastSilentRefreshMs < minGap) return;
+        lastSilentRefreshMs = now;
+        tokenRefreshPending = true;
+        try {
+            Log.i(TAG, "silent token refresh (force=" + force + ", hasToken=" + !empty + ")");
+            authWeb.loadUrl(SILENT_URL);
+            ui.removeCallbacks(tokenRefreshTimeout);
+            ui.postDelayed(tokenRefreshTimeout, 25_000L);
+        } catch (Throwable e) {
+            tokenRefreshPending = false;
+        }
+    }
+
+    private final Runnable tokenRefreshTimeout = new Runnable() {
+        @Override public void run() { tokenRefreshPending = false; }
+    };
+
+    /** Один раз мягко предлагаем войти в Spotify (отказ ничего не блокирует; вход остаётся в Настройках). */
+    private int loginOfferTries = 0;
+
+    private void maybeOfferLoginOnStart() {
+        try {
+            if (isFinishing() || isDestroyed() || loginMode) return;
+            if (authToken != null && !authToken.isEmpty()) return;
+            if (!isOnline()) return;
+            if (!resumed) return;
+            if (downloadPromptShowing) {
+                if (++loginOfferTries <= 6) ui.postDelayed(this::maybeOfferLoginOnStart, 3000L);
+                return;
+            }
+            if (!authPageLoaded) {
+                // страница Spotify в скрытом WebView ещё грузится — токен может прийти через пару секунд
+                if (++loginOfferTries <= 8) ui.postDelayed(this::maybeOfferLoginOnStart, 3000L);
+                return;
+            }
+            android.content.SharedPreferences sp = getSharedPreferences("sp_offer", Context.MODE_PRIVATE);
+            if (sp.getBoolean("login_offer_shown", false)) return;
+            sp.edit().putBoolean("login_offer_shown", true).apply();
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Войти в Spotify?")
+                    .setMessage("Это необязательно: плеер, поиск, рекомендации и друзья работают и без входа.\n\n"
+                            + "Со входом подтянутся твои плейлисты, лайки, профиль и заработает синхронизация со Spotify — автономно на телефоне без ПК и на компьютере. "
+                            + "Войти или обновить вход можно в любой момент в Настройках.")
+                    .setPositiveButton("Войти", (d, w) -> showLogin())
+                    .setNegativeButton("Не сейчас", null)
+                    .show();
+        } catch (Throwable ignored) {}
     }
 
     // =================================================================== content
@@ -1368,6 +1528,23 @@ public class MainActivity extends Activity {
     }
 
     private void updateMiniStatus(PlayerService s, Track t) {
+        // Ошибка воспроизведения (трек не найден / нет сети) — держим строкой в мини-плеере,
+        // чтобы не зависеть от короткого тоста.
+        if (s.error != null && !s.error.isEmpty() && !s.playing && !s.preparing) {
+            String err = s.error;
+            // название трека уже строкой выше — в мини-плеере не дублируем (иначе обрезается)
+            if (err.startsWith("Не нашёл полную версию")) err = "Не нашёл полную версию трека";
+            miniStatus.setVisibility(View.VISIBLE);
+            miniStatus.setText(err);
+            miniStatus.setTextColor(UiKit.RED);
+            return;
+        }
+        if (s.preview) {
+            miniStatus.setVisibility(View.VISIBLE);
+            miniStatus.setText(s.durationMs > 0 ? ("Превью · " + UiKit.fmt(s.durationMs)) : "Короткий отрывок");
+            miniStatus.setTextColor(UiKit.AMBER);
+            return;
+        }
         boolean local = s.local || LocalLibrary.has(this, t.id);
         if (local) {
             miniStatus.setVisibility(View.GONE);
@@ -1476,29 +1653,12 @@ public class MainActivity extends Activity {
     void sendToPc() {
         PlayerService s = PlayerService.instance;
         Track t = (s != null && s.track != null) ? s.track : currentTrack();
-        if (t == null) { toast("Нечего отправлять — включи трек"); return; }
+        final Track ft = t;
+        if (ft == null) { toast("Нечего отправлять — включи трек"); return; }
         long pos = (s != null && s.track != null) ? s.positionMs() : currentPositionMs();
-
-        SpicyConnect sc = SpicyConnect.get(this);
-        String uri = PcSync.spotifyUri(t);
-        if (sc.ready() && !uri.isEmpty()) {
-            String to = sc.effectiveTarget();
-            if (to.isEmpty()) {
-                for (SpicyConnect.Device d : sc.devices()) {
-                    if (d.controllable) { to = d.id; break; }
-                }
-            }
-            if (to.isEmpty()) {
-                toast("Нет устройств Spotify — открой Spotify на ПК");
-                return;
-            }
-            boolean ok = sc.play(to, uri, "", pos);
-            toast(ok ? "Играю в Spotify: " + t.title : "Spotify не принял команду");
-            return;
-        }
-
-        boolean ok = PcSync.sendNow(this, t, pos);
-        toast(ok ? "Играю на ПК: " + t.title : "ПК не в сети — проверь Spotify с расширением Spicetify");
+        PcSync.sendNow(this, ft, pos, (ok, info) -> toast(ok
+                ? "В Spotify (" + info + "): " + ft.title
+                : "Spotify не принял: " + info));
     }
 
     // ---------------------------------------------------------------- комната «слушаем вместе» (Social)
@@ -1608,7 +1768,6 @@ public class MainActivity extends Activity {
         if (!LocalLibrary.has(this, t.id) && DeviceSync.get(this).isAutoDownloadEnabled()) {
             DeviceSync.get(this).kick();
         }
-        toast("Включаю: " + t.title);
     }
 
     private void sendAction(String action) {
@@ -1826,8 +1985,16 @@ public class MainActivity extends Activity {
         } else if (isOnline()) {
             labels.add("Скачать для оффлайна");
             actions.add(() -> {
-                DeviceSync.get(this).downloadTrack(t);
-                toast("Добавлено в загрузку: " + t.title);
+                DeviceSync.DownloadResult r = DeviceSync.get(this).downloadTrackDetailed(t);
+                if (r.queued > 0) {
+                    toast(r.overLimit
+                            ? ("В очереди (сверх лимита " + r.maxMb + " МБ): " + t.title)
+                            : ("В очереди загрузки: " + t.title));
+                } else if (r.alreadyQueued > 0) {
+                    toast("Уже в очереди: " + t.title);
+                } else {
+                    toast("Уже на устройстве: " + t.title);
+                }
             });
         }
 
@@ -2062,7 +2229,6 @@ public class MainActivity extends Activity {
                     final String nm = nameEt.getText().toString().trim();
                     final String raw = textEt.getText().toString().trim();
                     if (raw.isEmpty()) { toast("Вставь список треков"); return; }
-                    toast("Ищу и импортирую треки…");
                     final List<Track> pool = mergedLibrary();
                     new Thread(() -> {
                         final UserPlaylists.Playlist pl = UserPlaylists.importFromText(this, nm.isEmpty() ? null : nm, raw, pool);
@@ -2146,9 +2312,16 @@ public class MainActivity extends Activity {
                 .setMessage(sourceLabel + "\n\nНовых треков: " + missing.size() + " " + UiKit.tracksWord(missing.size())
                         + " (~" + approxMb + " МБ).\nБез скачки они всё равно играют онлайн (стриминг).")
                 .setPositiveButton("Скачать", (d, w) -> {
-                    int added = ds.downloadTracks(missing);
-                    toast(added > 0 ? ("Добавлено в загрузку: " + added + " " + UiKit.tracksWord(added))
-                            : "Все треки уже на устройстве");
+                    DeviceSync.DownloadResult r = ds.downloadTracksDetailed(missing, true);
+                    if (r.queued > 0) {
+                        String msg = "В очереди загрузки: " + r.queued + " " + UiKit.tracksWord(r.queued);
+                        if (r.overLimit) msg += " (сверх лимита " + r.maxMb + " МБ)";
+                        toast(msg);
+                    } else if (r.alreadyQueued > 0) {
+                        toast("Уже в очереди загрузки: " + r.alreadyQueued);
+                    } else {
+                        toast("Все треки уже на устройстве");
+                    }
                 })
                 .setNegativeButton("Не сейчас", null)
                 .setNeutralButton("Не спрашивать", (d, w) -> {
@@ -2192,14 +2365,27 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    /** Показать выезжающую снизу шторку очереди. */
+    void openQueueDialog() {
+        if (player != null) player.showQueue();
+    }
+
     /** Кнопка «Скачать / В Music» в плеере: качает оффлайн или экспортирует в Music/SpicyPlayer для AIMP. */
     void downloadOrExportCurrentTrack() {
         Track t = currentTrack();
         if (t == null) return;
         if (!LocalLibrary.has(this, t.id)) {
             if (!isOnline()) { toast("Нет интернета для загрузки"); return; }
-            DeviceSync.get(this).downloadTrack(t);
-            toast("Скачиваю для оффлайна: " + t.title);
+            DeviceSync.DownloadResult r = DeviceSync.get(this).downloadTrackDetailed(t);
+            if (r.queued > 0) {
+                toast(r.overLimit
+                        ? ("В очереди (сверх лимита " + r.maxMb + " МБ): " + t.title)
+                        : ("В очереди загрузки: " + t.title));
+            } else if (r.alreadyQueued > 0) {
+                toast("Уже в очереди: " + t.title);
+            } else {
+                toast("Уже на устройстве: " + t.title);
+            }
             return;
         }
         new Thread(() -> {
@@ -2281,15 +2467,17 @@ public class MainActivity extends Activity {
         if (e == null) return;
         final String token = authToken;
         if (token == null || token.isEmpty()) {
-            if (!isOnline()) toast("Нет интернета — плейлист Spotify недоступен оффлайн");
-            else {
-                pendingSpotifyPlaylist = e;
-                toast("Подключаемся к Spotify — плейлист откроется сам");
-                showLogin();
-            }
+            if (!isOnline()) { toast("Нет интернета — плейлист Spotify недоступен оффлайн"); return; }
+            if (loginMode) { pendingSpotifyPlaylist = e; return; }
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Войти в Spotify?")
+                    .setMessage("Плейлист «" + e.name + "» откроется после входа.\n\n"
+                            + "Вход необязателен: без него работают поиск, рекомендации и треки на устройстве.")
+                    .setPositiveButton("Войти", (d, w) -> { pendingSpotifyPlaylist = e; showLogin(); })
+                    .setNegativeButton("Не сейчас", null)
+                    .show();
             return;
         }
-        toast("Загружаем «" + e.name + "»…");
         new Thread(() -> {
             SpotifySync.PlaylistResult pl = null;
             String err = null;
@@ -2309,7 +2497,18 @@ public class MainActivity extends Activity {
             final String e2 = err;
             final boolean exp = expired;
             runOnUiThread(() -> {
-                if (exp) { onTokenExpired(); toast(e2); return; }
+                if (exp) {
+                    // токен истёк — обновляем его в фоне и повторяем открытие плейлиста, когда придёт новый
+                    pendingSpotifyPlaylist = e;
+                    onTokenExpired();
+                    ui.postDelayed(() -> {
+                        if (pendingSpotifyPlaylist == e) {
+                            pendingSpotifyPlaylist = null;
+                            toast(e2 != null ? (e2 + " — войди заново в Настройках") : "Не удалось загрузить плейлист");
+                        }
+                    }, 15_000L);
+                    return;
+                }
                 if (res == null || res.tracks.isEmpty()) {
                     toast(e2 == null ? "В плейлисте нет доступных треков" : e2);
                     return;
@@ -2326,11 +2525,6 @@ public class MainActivity extends Activity {
                     cp.refresh();
                 }
                 openPage(cp);
-                String sig = "pl:" + e.uri + ":" + res.tracks.size();
-                if (DeviceSync.get(this).shouldPromptSig(sig)) {
-                    DeviceSync.get(this).markPromptedSig(sig);
-                    promptDownloadTracks("Плейлист «" + e.name + "»", res.tracks, false);
-                }
             });
         }, "sp-playlist").start();
     }

@@ -381,6 +381,18 @@ final class UiKit {
                     stIcon.setVisibility(View.VISIBLE);
                     stIcon.setImageResource(R.drawable.sp_ic_download);
                     stIcon.setColorFilter(GREEN);
+                } else if (code == SyncStatus.ST_QUEUED) {
+                    status.setVisibility(View.VISIBLE);
+                    status.setText("В очереди");
+                    status.setTextColor(SUB);
+                    stIcon.setVisibility(View.VISIBLE);
+                    stIcon.setImageResource(R.drawable.sp_ic_download);
+                    stIcon.setColorFilter(SUB);
+                } else if (code == SyncStatus.ST_FAILED) {
+                    status.setVisibility(View.VISIBLE);
+                    status.setText("Не скачался");
+                    status.setTextColor(RED);
+                    stIcon.setVisibility(View.GONE);
                 } else {
                     status.setVisibility(View.GONE);
                     stIcon.setVisibility(View.GONE);

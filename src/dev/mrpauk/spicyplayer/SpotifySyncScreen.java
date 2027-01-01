@@ -266,21 +266,27 @@ final class SpotifySyncScreen {
         pcIcon.setColorFilter(ready && on ? UiKit.GREEN : UiKit.SUB);
 
         if (!on) {
-            pcSub.setText("Выключено — треки из Spicy не уходят на ПК");
+            pcSub.setText("Выключено — синхронизация со Spotify отключена");
             return;
         }
         if (ready) {
+            boolean selfOnly = SpicyConnect.TARGET_SELF.equals(sc.target());
             String target = sc.effectiveTarget();
             String targetName = "";
             for (SpicyConnect.Device d : devs) if (d.id.equals(target)) targetName = d.title();
             SpicyConnect.PlayerState st = sc.state();
             StringBuilder b = new StringBuilder();
-            b.append("Spotify Connect: устройств — ").append(devs.size());
-            if (!targetName.isEmpty()) b.append(" · цель: ").append(targetName);
-            if (st != null && st.trackUri != null && !st.trackUri.isEmpty()) {
-                b.append(st.paused ? "\nНа устройстве пауза" : "\nНа устройстве играет трек");
+            if (selfOnly || (targetName.isEmpty() && sc.isSelfPlayerSupported())) {
+                b.append("Spotify Connect: автономно на телефоне");
+                if (sc.isSelfActive()) b.append(" · активно");
+            } else {
+                b.append("Spotify Connect: устройств — ").append(devs.size());
+                if (!targetName.isEmpty()) b.append(" · цель: ").append(targetName);
             }
-            b.append("\nНажми, чтобы выбрать устройство");
+            if (st != null && st.trackUri != null && !st.trackUri.isEmpty()) {
+                b.append(st.paused ? "\nВ Spotify пауза" : "\nВ Spotify играет трек");
+            }
+            b.append("\nНажми, чтобы выбрать режим / устройство");
             pcSub.setText(b.toString());
             return;
         }
@@ -297,8 +303,10 @@ final class SpotifySyncScreen {
         List<SpicyConnect.Device> devs = sc.devices();
         final List<String> ids = new ArrayList<>();
         final List<String> labels = new ArrayList<>();
-        ids.add("");
-        labels.add("Авто (активное устройство)");
+        ids.add(SpicyConnect.TARGET_AUTO);
+        labels.add("Авто (ПК если открыт, иначе этот телефон)");
+        ids.add(SpicyConnect.TARGET_SELF);
+        labels.add("Только этот телефон (автономно без ПК)");
         for (SpicyConnect.Device d : devs) {
             ids.add(d.id);
             String type = d.type.isEmpty() ? "" : " · " + d.type;

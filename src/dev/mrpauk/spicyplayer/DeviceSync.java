@@ -11,6 +11,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,8 +55,10 @@ public final class DeviceSync {
     private static final long RETRY_TTL_MS = 5 * 60 * 1000L;
     private static final long EVICT_TTL_MS = 7L * 24 * 3600 * 1000L;
     private static final String PREFS = "sp_device_sync";
-    /** Версия подбора аудио: 3 — транслитерация кириллица↔латиница + строгий фильтр исполнителя (см. YouTubeAudio). */
-    private static final int PICKER_VER = 3;
+    /** Версия подбора аудио: 4 — searchTitle без спецсимволов + третий источник Muzofond. */
+    private static final int PICKER_VER = 4;
+    /** Поднимаем при добавлении нового источника аудио, чтобы старые «не нашёл» перепроверились сразу. */
+    private static final int FAIL_RESET_VER = 1;
     /** Файлы с другой длительностью (не студийная версия) перекачиваем: текст синхронизирован под версию Spotify. */
     private static final double DUR_TOL_SEC = 2.5;
 
@@ -64,6 +67,37 @@ public final class DeviceSync {
     public static synchronized DeviceSync get(Context c) {
         if (inst == null) inst = new DeviceSync(c.getApplicationContext());
         return inst;
+    }
+
+    public static final class DownloadResult {
+        public int totalValid = 0;
+        public int queued = 0;
+        public int alreadyQueued = 0;
+        public int alreadyLocal = 0;
+        public int pinnedExisting = 0;
+        public int needMb = 0;
+        public int usedMb = 0;
+        public int protectedMb = 0;
+        public int evictableMb = 0;
+        public int evictableCount = 0;
+        public int maxMb = 0;
+        public boolean overLimit = false;
+        public int shortageMb = 0;
+        public int missingCount() { return queued + alreadyQueued; }
+    }
+
+    public static final class StorageStats {
+        public long totalBytes = 0;
+        public long protectedBytes = 0;
+        public long evictableBytes = 0;
+        public long maxBytes = 0;
+        public int totalCount = 0;
+        public int protectedCount = 0;
+        public int evictableCount = 0;
+        public int maxMb = 0;
+        public int usedMb() { return (int) Math.round(totalBytes / 1048576.0); }
+        public int protectedMb() { return (int) Math.round(protectedBytes / 1048576.0); }
+        public int evictableMb() { return (int) Math.round(evictableBytes / 1048576.0); }
     }
 
     private static final class Job {
@@ -85,11 +119,15 @@ public final class DeviceSync {
     private final Map<String, Job> active = new LinkedHashMap<>();
     private final List<String> queue = new ArrayList<>();
     private final Map<String, Track> manualQueue = new LinkedHashMap<>();
+    /** Вручную скачанные пользователем треки — защищены от автоматического LRU-вытеснения. */
+    private final Set<String> manualSaved = new HashSet<>();
     private final Map<String, FailInfo> failed = new HashMap<>();
     private final Map<String, Long> evicted = new HashMap<>();
     private final ExecutorService pool;
     private volatile boolean started = false;
     private volatile boolean wake = false;
+    /** Офлайн: планировщик не запускает загрузки и не жжёт ошибками треки, пока сеть не вернётся. */
+    private volatile boolean offlinePaused = false;
 
     private DeviceSync(Context app) {
         this.app = app;
@@ -110,6 +148,15 @@ public final class DeviceSync {
             return t;
         });
         loadState();
+        YouTubeAudio.setEconomyQuality(isEconomyQuality());
+        if (sp.getInt("fail_reset_ver", 0) < FAIL_RESET_VER) {
+            synchronized (lock) {
+                failed.clear();
+                saveFailed();
+            }
+            sp.edit().putInt("fail_reset_ver", FAIL_RESET_VER).apply();
+            Log.i(TAG, "device sync: failed cache cleared for new audio source (ver " + FAIL_RESET_VER + ")");
+        }
     }
 
     // ------------------------------------------------------------------ persistence
@@ -143,6 +190,14 @@ public final class DeviceSync {
                         if (System.currentTimeMillis() - at < EVICT_TTL_MS) evicted.put(k, at);
                     }
                 }
+                String ms = sp.getString("manual_saved", "");
+                if (!ms.isEmpty()) {
+                    JSONArray a = new JSONArray(ms);
+                    for (int i = 0; i < a.length(); i++) {
+                        String id = a.optString(i, "");
+                        if (!id.isEmpty()) manualSaved.add(id);
+                    }
+                }
                 String mq = sp.getString("manual_queue", "");
                 if (!mq.isEmpty()) {
                     for (Track t : Track.listFromJson(new JSONArray(mq))) {
@@ -155,6 +210,14 @@ public final class DeviceSync {
                 Log.w(TAG, "device sync load: " + t);
             }
         }
+    }
+
+    private void saveManualSaved() {
+        JSONArray a = new JSONArray();
+        synchronized (lock) {
+            for (String id : manualSaved) a.put(id);
+        }
+        sp.edit().putString("manual_saved", a.toString()).apply();
     }
 
     private void saveManualQueue() {
@@ -251,6 +314,27 @@ public final class DeviceSync {
         return name == null ? "" : name.trim().toLowerCase();
     }
 
+    /** Все исполнители трека (не только первый): «k1n1ch, itzice» разрешает и k1n1ch, и itzice. */
+    private static void addArtists(Set<String> set, Track t) {
+        if (t == null) return;
+        String all = t.artists == null ? "" : t.artists;
+        for (String part : all.split(",")) {
+            String na = normArtist(part);
+            if (!na.isEmpty()) set.add(na);
+        }
+        String na = normArtist(t.artistMain());
+        if (!na.isEmpty()) set.add(na);
+    }
+
+    private static boolean artistAllowed(Set<String> set, Track t) {
+        if (t == null) return false;
+        String all = t.artists == null ? "" : t.artists;
+        for (String part : all.split(",")) {
+            if (set.contains(normArtist(part))) return true;
+        }
+        return set.contains(normArtist(t.artistMain()));
+    }
+
     /**
      * Белый список автозагрузки: только треки из рекомендаций, плейлистов, лайков
      * и треки артистов, которые встречаются в этих плейлистах/рекомендациях.
@@ -264,16 +348,14 @@ public final class DeviceSync {
         List<Track> liked = Store.getLiked(app);
         for (Track t : liked) {
             addWanted(out, t);
-            String na = t == null ? "" : normArtist(t.artistMain());
-            if (!na.isEmpty()) allowedArtists.add(na);
+            addArtists(allowedArtists, t);
         }
 
         for (UserPlaylists.Playlist p : UserPlaylists.getAll(app)) {
             if (p == null || p.tracks == null) continue;
             for (Track t : p.tracks) {
                 addWanted(out, t);
-                String na = t == null ? "" : normArtist(t.artistMain());
-                if (!na.isEmpty()) allowedArtists.add(na);
+                addArtists(allowedArtists, t);
             }
         }
 
@@ -282,21 +364,20 @@ public final class DeviceSync {
                 if (sh == null || sh.tracks == null) continue;
                 for (Track t : sh.tracks) {
                     addWanted(out, t);
-                    String na = t == null ? "" : normArtist(t.artistMain());
-                    if (!na.isEmpty()) allowedArtists.add(na);
+                    addArtists(allowedArtists, t);
                 }
             }
         }
 
         if (!allowedArtists.isEmpty()) {
             for (Track t : Store.getRecent(app)) {
-                if (t != null && allowedArtists.contains(normArtist(t.artistMain()))) addWanted(out, t);
+                if (artistAllowed(allowedArtists, t)) addWanted(out, t);
             }
             for (Track t : SpotifySync.savedTracks(app)) {
-                if (t != null && allowedArtists.contains(normArtist(t.artistMain()))) addWanted(out, t);
+                if (artistAllowed(allowedArtists, t)) addWanted(out, t);
             }
             for (Track t : Store.getShared(app)) {
-                if (t != null && allowedArtists.contains(normArtist(t.artistMain()))) addWanted(out, t);
+                if (artistAllowed(allowedArtists, t)) addWanted(out, t);
             }
         }
         return new ArrayList<>(out.values());
@@ -323,6 +404,7 @@ public final class DeviceSync {
         synchronized (lock) {
             keep.addAll(active.keySet());
             keep.addAll(manualQueue.keySet());
+            keep.addAll(manualSaved);
         }
         int removed = 0;
         long freed = 0;
@@ -337,50 +419,168 @@ public final class DeviceSync {
                 if (f.delete()) {
                     removed++;
                     freed += len;
-                    evicted.remove(id);
+                    synchronized (lock) { evicted.remove(id); }
                 }
             }
         }
-        saveEvicted();
+        synchronized (lock) { saveEvicted(); }
         kick();
         return new int[]{removed, (int) (freed / (1024L * 1024L))};
     }
 
+    /** Экономичное качество загрузки (~48 кбит/с AAC вместо ~128 кбит/с — экономит ~2.5× места). */
+    public boolean isEconomyQuality() {
+        return sp.getBoolean("economy_quality", false);
+    }
+
+    public void setEconomyQuality(boolean on) {
+        sp.edit().putBoolean("economy_quality", on).apply();
+        YouTubeAudio.setEconomyQuality(on);
+    }
+
+    /** Точная статистика хранилища: что защищено (лайки, топ недавних, ручные загрузки), а что можно вытеснить. */
+    public StorageStats storageStats() {
+        StorageStats s = new StorageStats();
+        int maxMb = getMaxMb();
+        s.maxMb = maxMb;
+        s.maxBytes = maxMb > 0 ? maxMb * 1024L * 1024L : 0L;
+        File[] fs = LocalLibrary.dir(app).listFiles();
+        if (fs == null) return s;
+        Set<String> protectedIds = new HashSet<>(ids(Store.getLiked(app)));
+        List<String> rec = ids(Store.getRecent(app));
+        for (int i = 0; i < Math.min(KEEP_RECENT, rec.size()); i++) protectedIds.add(rec.get(i));
+        synchronized (lock) {
+            protectedIds.addAll(active.keySet());
+            protectedIds.addAll(manualQueue.keySet());
+            protectedIds.addAll(manualSaved);
+        }
+        for (File f : fs) {
+            String nm = f.getName();
+            if (!nm.endsWith(LocalLibrary.EXT) || f.length() <= 8192) continue;
+            long len = f.length();
+            String id = nm.substring(0, nm.length() - LocalLibrary.EXT.length());
+            s.totalBytes += len;
+            s.totalCount++;
+            if (protectedIds.contains(id)) {
+                s.protectedBytes += len;
+                s.protectedCount++;
+            } else {
+                s.evictableBytes += len;
+                s.evictableCount++;
+            }
+        }
+        return s;
+    }
+
+    private long estimateBytes(Track t) {
+        long bps = isEconomyQuality() ? 6000L : 16000L; // ~48 или ~128 кбит/с
+        if (t != null && t.durationMs > 0) {
+            long est = (t.durationMs / 1000L) * bps;
+            return Math.max(400_000L, est);
+        }
+        return isEconomyQuality() ? 1_300_000L : 3_200_000L;
+    }
+
+    /**
+     * Проверить и (если commit=true) поставить список треков в ручную загрузку.
+     * Уже скачанные треки из списка закрепляются (manualSaved), чтобы LRU-вытеснение не удалило их снова.
+     */
+    public DownloadResult downloadTracksDetailed(List<Track> list, boolean commit) {
+        DownloadResult res = new DownloadResult();
+        StorageStats st = storageStats();
+        res.maxMb = st.maxMb;
+        res.usedMb = st.usedMb();
+        res.protectedMb = st.protectedMb();
+        res.evictableMb = st.evictableMb();
+        res.evictableCount = st.evictableCount;
+        if (list == null || list.isEmpty()) return res;
+
+        Set<String> seen = new HashSet<>();
+        List<Track> toQueue = new ArrayList<>();
+        List<String> toPin = new ArrayList<>();
+        long needBytes = 0;
+
+        synchronized (lock) {
+            for (Track t : list) {
+                if (t == null || t.id == null || t.id.isEmpty() || !seen.add(t.id)) continue;
+                res.totalValid++;
+                if (LocalLibrary.has(app, t.id)) {
+                    res.alreadyLocal++;
+                    if (!manualSaved.contains(t.id)) {
+                        toPin.add(t.id);
+                    }
+                    continue;
+                }
+                if (manualQueue.containsKey(t.id) || active.containsKey(t.id)) {
+                    // Если трек упал с ошибкой ранее и пользователь снова нажал «Скачать» — сбрасываем ошибку
+                    if (commit) {
+                        failed.remove(t.id);
+                        evicted.remove(t.id);
+                    }
+                    res.alreadyQueued++;
+                    needBytes += estimateBytes(t);
+                    continue;
+                }
+                toQueue.add(t);
+                needBytes += estimateBytes(t);
+            }
+        }
+
+        res.needMb = needBytes > 0 ? Math.max(1, (int) Math.round(needBytes / 1048576.0)) : 0;
+        if (st.maxBytes > 0 && needBytes > 0) {
+            long freeAndEvictable = Math.max(0L, st.maxBytes - st.totalBytes) + st.evictableBytes;
+            if (needBytes > freeAndEvictable) {
+                res.overLimit = true;
+                res.shortageMb = Math.max(1, (int) Math.round((needBytes - freeAndEvictable) / 1048576.0));
+            }
+        }
+
+        if (commit) {
+            start();
+            boolean pinChanged = false;
+            boolean qChanged = false;
+            synchronized (lock) {
+                for (String id : toPin) {
+                    if (manualSaved.add(id)) {
+                        res.pinnedExisting++;
+                        pinChanged = true;
+                    }
+                }
+                for (Track t : toQueue) {
+                    failed.remove(t.id);
+                    evicted.remove(t.id);
+                    manualQueue.put(t.id, t);
+                    res.queued++;
+                    qChanged = true;
+                }
+            }
+            if (pinChanged) saveManualSaved();
+            if (qChanged) saveManualQueue();
+            if (pinChanged || qChanged || res.alreadyQueued > 0) {
+                writeState(System.currentTimeMillis(), getMaxMb());
+                kick();
+            }
+        } else {
+            res.queued = toQueue.size();
+            res.pinnedExisting = toPin.size();
+        }
+        return res;
+    }
+
     /** Скачать конкретный трек вручную для оффлайна (даже если автозагрузка выключена). */
     public void downloadTrack(Track t) {
-        if (t == null || t.id == null || t.id.isEmpty()) return;
-        if (LocalLibrary.has(app, t.id)) return;
-        start();
-        synchronized (lock) {
-            failed.remove(t.id);
-            evicted.remove(t.id);
-            manualQueue.put(t.id, t);
-        }
-        saveManualQueue();
-        kick();
+        downloadTrackDetailed(t);
+    }
+
+    public DownloadResult downloadTrackDetailed(Track t) {
+        List<Track> one = new ArrayList<>(1);
+        if (t != null) one.add(t);
+        return downloadTracksDetailed(one, true);
     }
 
     /** Скачать список треков (например, весь плейлист) для оффлайна. */
     public int downloadTracks(List<Track> list) {
-        if (list == null || list.isEmpty()) return 0;
-        start();
-        int added = 0;
-        synchronized (lock) {
-            for (Track t : list) {
-                if (t == null || t.id == null || t.id.isEmpty()) continue;
-                if (LocalLibrary.has(app, t.id)) continue;
-                failed.remove(t.id);
-                evicted.remove(t.id);
-                manualQueue.put(t.id, t);
-                added++;
-            }
-        }
-        if (added > 0) {
-            saveManualQueue();
-            writeState(System.currentTimeMillis(), getMaxMb());
-            kick();
-        }
-        return added;
+        return downloadTracksDetailed(list, true).queued;
     }
 
     public int getMaxMb() {
@@ -388,7 +588,16 @@ public final class DeviceSync {
     }
 
     public void setMaxMb(int mb) {
+        int prev = getMaxMb();
         sp.edit().putInt("max_mb", mb).apply();
+        // Если лимит увеличили или включили «Без лимита» (0) — снимаем метку вытеснения,
+        // чтобы всё ранее удалённое само докачалось обратно
+        if (mb == 0 || (prev > 0 && mb > prev)) {
+            synchronized (lock) {
+                evicted.clear();
+                saveEvicted();
+            }
+        }
         kick();
     }
 
@@ -407,6 +616,7 @@ public final class DeviceSync {
         synchronized (lock) {
             keep.addAll(active.keySet());
             keep.addAll(manualQueue.keySet());
+            keep.addAll(manualSaved);
         }
         long freed = 0;
         long now = System.currentTimeMillis();
@@ -435,10 +645,12 @@ public final class DeviceSync {
         if (id == null || id.isEmpty()) return;
         synchronized (lock) {
             manualQueue.remove(id);
+            manualSaved.remove(id);
             evicted.put(id, System.currentTimeMillis());
+            saveEvicted();
         }
         saveManualQueue();
-        saveEvicted();
+        saveManualSaved();
         writeState(System.currentTimeMillis(), getMaxMb());
     }
 
@@ -448,6 +660,24 @@ public final class DeviceSync {
     }
 
     // ------------------------------------------------------------------ scheduler
+
+    private boolean isOnline() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                android.net.Network nw = cm.getActiveNetwork();
+                if (nw == null) return false;
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(nw);
+                return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            }
+            @SuppressWarnings("deprecation")
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected();
+        } catch (Throwable ignored) {
+            return true; // при сомнениях не тормозим загрузки
+        }
+    }
 
     private void loop() {
         while (true) {
@@ -468,14 +698,34 @@ public final class DeviceSync {
     private void tick() {
         long now = System.currentTimeMillis();
 
-        // 1) Что хотим иметь на устройстве: ручные загрузки (всегда) + автозагрузка библиотеки (только если включена).
+        // 0) Офлайн: сеть недоступна — новые загрузки не запускаем, треки не помечаем ошибками.
+        //    Планировщик тикает раз в секунду, так что при появлении сети работа продолжится сама.
+        if (!isOnline()) {
+            if (!offlinePaused) {
+                offlinePaused = true;
+                synchronized (lock) { queue.clear(); }
+                Log.i(TAG, "device sync: офлайн — загрузки на паузе");
+                writeState(now, getMaxMb());
+            }
+            return;
+        }
+        if (offlinePaused) {
+            offlinePaused = false;
+            Log.i(TAG, "device sync: сеть вернулась — продолжаю");
+        }
+
+        // 1) Что хотим иметь на устройстве: ручные загрузки (всегда) + автозагрузка библиотеки (только если включена и есть место до лимита).
         List<Track> recent = Store.getRecent(app);
         List<Track> liked = Store.getLiked(app);
+        int maxMb = sp.getInt("max_mb", DEFAULT_MAX_MB);
+        long maxBytes = maxMb > 0 ? maxMb * 1024L * 1024L : 0L;
+        StorageStats stNow = storageStats();
+        boolean autoHasSpace = maxBytes <= 0 || stNow.protectedBytes < maxBytes;
         LinkedHashMap<String, Track> wantedMap = new LinkedHashMap<>();
         synchronized (lock) {
             for (Track t : manualQueue.values()) addWanted(wantedMap, t);
         }
-        if (isAutoDownloadEnabled()) {
+        if (isAutoDownloadEnabled() && autoHasSpace) {
             for (Track t : buildAllowedTracks()) addWanted(wantedMap, t);
         }
         List<Track> wanted = new ArrayList<>(wantedMap.values());
@@ -490,8 +740,6 @@ public final class DeviceSync {
         Set<String> have = haveIds(dir);
 
         // 3) Лимит кэша (LRU).
-        int maxMb = sp.getInt("max_mb", DEFAULT_MAX_MB);
-        long maxBytes = maxMb > 0 ? maxMb * 1024L * 1024L : 0L;
         synchronized (lock) {
             Set<String> keep = new HashSet<>(active.keySet());
             keep.addAll(manualQueue.keySet());
@@ -505,7 +753,11 @@ public final class DeviceSync {
                 if (t.id == null || t.id.isEmpty()) continue;
                 if (have.contains(t.id) || active.containsKey(t.id)) continue;
                 FailInfo fi = failed.get(t.id);
-                if (fi != null && now - fi.at < fi.ttlMs && !(now - fi.at > 60000 && inTopRecent(recentIds, t.id, 3))) continue;
+                // «Не нашёл» (FAIL_TTL) не перепроверяем каждую минуту даже для недавних треков —
+                // быстрый повтор только для временных сбоев (сеть/троттлинг/403).
+                boolean recentRetry = fi != null && fi.ttlMs <= RETRY_TTL_MS
+                        && now - fi.at > 60000 && inTopRecent(recentIds, t.id, 3);
+                if (fi != null && now - fi.at < fi.ttlMs && !recentRetry) continue;
                 Long ev = evicted.get(t.id);
                 if (ev != null && now - ev < EVICT_TTL_MS && !inTopRecent(recentIds, t.id)) continue;
                 todo.add(t);
@@ -544,6 +796,7 @@ public final class DeviceSync {
      */
     private void migrateOldPicks(List<Track> wanted) {
         if (sp.getInt("picker_ver", 1) >= PICKER_VER) return;
+        if (wanted == null || wanted.isEmpty()) return;
         File dir = LocalLibrary.dir(app);
         int removed = 0;
         for (Track t : wanted) {
@@ -618,6 +871,7 @@ public final class DeviceSync {
         for (int i = 0; i < recentIds.size(); i++) order.put(recentIds.get(i), i);
         Set<String> protectedIds = new HashSet<>(keepIds);
         protectedIds.addAll(likedIds);
+        synchronized (lock) { protectedIds.addAll(manualSaved); }
         for (int i = 0; i < Math.min(KEEP_RECENT, recentIds.size()); i++) protectedIds.add(recentIds.get(i));
         List<File> victims = new ArrayList<>();
         for (File f : files) {
@@ -708,6 +962,24 @@ public final class DeviceSync {
                     }
                 }
             }
+            if (err != null) {
+                // запасной источник: SoundCloud (полные версии, которых нет на YouTube / age-restricted)
+                String ytErr = err;
+                String scErr = trySoundCloud(t, part, j, dir);
+                if (scErr == null) {
+                    err = null;
+                } else {
+                    // третий запасной источник: Muzofond (MP3, русский андеграунд)
+                    String mzErr = tryMuzofond(t, part, j, dir);
+                    if (mzErr == null) {
+                        err = null;
+                    } else if (ytErr.startsWith("не нашёл") && scErr.startsWith("не нашёл") && mzErr.startsWith("не нашёл")) {
+                        err = "не нашёл подходящего аудио (YouTube/SoundCloud/Muzofond)";
+                    } else {
+                        err = ytErr + "; SoundCloud: " + scErr + "; Muzofond: " + mzErr;
+                    }
+                }
+            }
         } catch (Throwable e) {
             err = "ошибка: " + e;
         } finally {
@@ -721,22 +993,125 @@ public final class DeviceSync {
                     failed.remove(t.id);
                     evicted.remove(t.id);
                     mqChanged = (manualQueue.remove(t.id) != null);
+                    if (mqChanged) manualSaved.add(t.id);
                     saveFailed();
                     saveEvicted();
                     Log.i(TAG, "device sync OK: " + t.id + " (" + t.title + ")");
+                } else if (!isOnline()) {
+                    // сеть пропала во время загрузки — это не ошибка трека: повторим, как только сеть вернётся
+                    Log.i(TAG, "device sync: офлайн, отложен " + t.id + " (" + t.title + ")");
                 } else {
                     FailInfo fi = new FailInfo();
                     fi.at = System.currentTimeMillis();
                     fi.msg = err;
-                    // «не нашёл»/«YouTube: …» — повторять смысла нет долго; 403/сеть/файл — стоит попробовать через пару минут
-                    fi.ttlMs = (err.startsWith("не нашёл") || err.startsWith("YouTube:")) ? FAIL_TTL_MS : RETRY_TTL_MS;
+                    // «не нашёл»/«YouTube: …» — повторять смысла нет долго; 403/сеть/файл — стоит попробовать через пару минут.
+                    // Если YouTube не нашёл, а SoundCloud/Muzofond упали по сети/троттлингу — тоже короткий повтор.
+                    boolean auxTransient = (err.contains("SoundCloud:") || err.contains("Muzofond:"))
+                            && !err.startsWith("не нашёл подходящего аудио (");
+                    fi.ttlMs = (!auxTransient && (err.startsWith("не нашёл") || err.startsWith("YouTube:"))) ? FAIL_TTL_MS : RETRY_TTL_MS;
                     failed.put(t.id, fi);
                     saveFailed();
                     Log.w(TAG, "device sync FAIL: " + t.id + " (" + t.title + "): " + err);
                 }
             }
-            if (mqChanged) saveManualQueue();
+            if (mqChanged) {
+                saveManualQueue();
+                saveManualSaved();
+            }
             wake = true;
+        }
+    }
+
+    /** Скачать трек с Muzofond в part; null — успех (файл уже переименован в music/&lt;id&gt;.m4a), иначе текст ошибки. */
+    private String tryMuzofond(Track t, File part, Job j, File dir) {
+        double exp = t.durationMs / 1000.0;
+        try {
+            List<MuzofondAudio.Cand> cands;
+            try {
+                cands = MuzofondAudio.findCandidatesChecked(t.title, t.artists, t.durationMs);
+            } catch (IOException me) {
+                return me.getMessage() == null ? "ошибка поиска" : me.getMessage();
+            }
+            if (cands.isEmpty()) return "не нашёл подходящего аудио";
+            String last = "не нашёл подходящего аудио";
+            for (MuzofondAudio.Cand c : cands) {
+                synchronized (lock) { j.stage = "download"; j.progress = 0; }
+                try {
+                    if (part.exists()) part.delete();
+                    MuzofondAudio.download(c, part, pct -> { synchronized (lock) { j.progress = pct; } });
+                    double real = probeDuration(part);
+                    if (exp > 60 && real > 0 && Math.abs(real - exp) > Math.max(8.0, exp * 0.05)) {
+                        last = "длительность не совпала (" + Math.round(real) + " c вместо " + Math.round(exp) + " c)";
+                        part.delete();
+                        continue;
+                    }
+                    File dst = new File(dir, t.id + LocalLibrary.EXT);
+                    if (dst.exists()) dst.delete();
+                    if (!part.renameTo(dst)) {
+                        last = "не удалось сохранить файл";
+                        part.delete();
+                        continue;
+                    }
+                    Log.i(TAG, "device sync Muzofond: " + t.id + " (" + t.title + ") -> " + c.artist + " - " + c.title);
+                    return null;
+                } catch (Throwable e) {
+                    last = "скачивание не удалось: " + e.getMessage();
+                    try { if (part.exists()) part.delete(); } catch (Throwable ignored) {}
+                }
+            }
+            return last;
+        } catch (Throwable e) {
+            return "ошибка: " + e;
+        }
+    }
+
+    private String trySoundCloud(Track t, File part, Job j, File dir) {
+        double exp = t.durationMs / 1000.0;
+        try {
+            List<YouTubeAudio.Cand> cands;
+            try {
+                cands = SoundCloudAudio.findCandidatesChecked(t.title, t.artists, t.durationMs);
+            } catch (IOException se) {
+                // сеть/троттлинг SoundCloud (HTTP 202/429) — не «не нашёл», а временная ошибка
+                return se.getMessage() == null ? "SoundCloud: ошибка поиска" : se.getMessage();
+            }
+            if (cands.isEmpty()) return "не нашёл подходящего аудио";
+            String last = "не нашёл подходящего аудио";
+            for (YouTubeAudio.Cand c : cands) {
+                synchronized (lock) { j.stage = "download"; j.progress = 0; }
+                try {
+                    SoundCloudAudio.Resolved r = SoundCloudAudio.resolve(c.id);
+                    if (part.exists()) part.delete();
+                    SoundCloudAudio.download(r, part, pct -> { synchronized (lock) { j.progress = pct; } });
+                    long size = part.length();
+                    if (size < 50000) {
+                        last = "файл слишком маленький";
+                        part.delete();
+                        continue;
+                    }
+                    double real = probeDuration(part);
+                    if (exp > 60 && real > 0 && Math.abs(real - exp) > Math.max(8.0, exp * 0.05)) {
+                        last = "длительность не совпала (" + Math.round(real) + " c вместо " + Math.round(exp) + " c)";
+                        part.delete();
+                        continue;
+                    }
+                    File dst = new File(dir, t.id + LocalLibrary.EXT);
+                    if (dst.exists()) dst.delete();
+                    if (!part.renameTo(dst)) {
+                        last = "не удалось сохранить файл";
+                        part.delete();
+                        continue;
+                    }
+                    Log.i(TAG, "device sync SoundCloud: " + t.id + " (" + t.title + ") from " + c.id);
+                    return null;
+                } catch (Throwable e) {
+                    last = "скачивание не удалось: " + e.getMessage();
+                    try { if (part.exists()) part.delete(); } catch (Throwable ignored) {}
+                }
+            }
+            return last;
+        } catch (Throwable e) {
+            return "ошибка: " + e;
         }
     }
 

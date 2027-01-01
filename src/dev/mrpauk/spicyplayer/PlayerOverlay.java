@@ -3,15 +3,21 @@ package dev.mrpauk.spicyplayer;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
 
 /** Полноэкранный «Сейчас играет»: обложка, статус загрузки полного трека, прогресс, управление, очередь, текст. */
 final class PlayerOverlay {
@@ -28,6 +34,12 @@ final class PlayerOverlay {
     private ProgressBar statusBar;
     private LinearLayout nextRow, openRow, dlBtn;
     private LinearLayout statusCard;
+    private View queueScrim;
+    private LinearLayout queueSheet, queueListBox;
+    private ScrollView queueScroll;
+    private TextView queueTitleTv;
+    private boolean queueOpen = false;
+    private final List<Runnable> queueBinders = new ArrayList<>();
     private String shownKey = "";
     private final int coverPx;
 
@@ -83,6 +95,7 @@ final class PlayerOverlay {
         mic = UiKit.tapIcon(a, R.drawable.encore_icon_mic, Color.WHITE, 22, v -> a.openLyricsFromPlayer());
         top.addView(mic);
         col.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        attachDownDismiss(top);
 
         // ---- обложка (обычная / виниловая пластинка с обложкой-яблоком по центру / скрыта в fullbleed)
         FrameLayout artWrap = new FrameLayout(a);
@@ -112,6 +125,7 @@ final class PlayerOverlay {
             col.addView(artWrap, alp);
             col.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 0.55f));
         }
+        attachArtGestures(artWrap);
 
         // ---- название / артист / лайк
         LinearLayout titleRow = new LinearLayout(a);
@@ -254,7 +268,8 @@ final class PlayerOverlay {
         nextRow.setBackground(UiKit.gd(a, UiKit.WHITE8, ThemeEngine.current().cardRadiusDp));
         nextRow.setPadding(a.dp(10), a.dp(7), a.dp(10), a.dp(7));
         nextRow.setClickable(true);
-        nextRow.setOnClickListener(v -> a.nextTrack());
+        nextRow.setOnClickListener(v -> showQueue());
+        attachNextRowSwipeUp(nextRow);
         TextView nqLabel = UiKit.tv(a, "ДАЛЕЕ В ОЧЕРЕДИ", 10f, UiKit.SUB, Fonts.uiBold());
         nqLabel.setLetterSpacing(0.08f);
         nextRow.addView(nqLabel);
@@ -342,6 +357,233 @@ final class PlayerOverlay {
         col.addView(bottomRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         root.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        buildQueueSheet();
+    }
+
+    private void buildQueueSheet() {
+        queueScrim = new View(a);
+        queueScrim.setBackgroundColor(0x99000000);
+        queueScrim.setAlpha(0f);
+        queueScrim.setVisibility(View.GONE);
+        queueScrim.setClickable(true);
+        queueScrim.setOnClickListener(v -> hideQueue());
+        root.addView(queueScrim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        queueSheet = new LinearLayout(a);
+        queueSheet.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(UiKit.ELEV);
+        float r = a.dp(22);
+        sheetBg.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
+        queueSheet.setBackground(sheetBg);
+        queueSheet.setElevation(a.dp(20));
+        queueSheet.setVisibility(View.GONE);
+        queueSheet.setClickable(true);
+
+        // Шапка шторки с полоской-ручкой (свайп вниз закрывает)
+        LinearLayout handleWrap = new LinearLayout(a);
+        handleWrap.setOrientation(LinearLayout.VERTICAL);
+        handleWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        handleWrap.setPadding(a.dp(16), a.dp(10), a.dp(12), a.dp(8));
+
+        View handle = new View(a);
+        handle.setBackground(UiKit.gd(a, 0x55FFFFFF, 3f));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(a.dp(40), a.dp(4));
+        hlp.setMargins(0, 0, 0, a.dp(10));
+        handleWrap.addView(handle, hlp);
+
+        LinearLayout qHeader = new LinearLayout(a);
+        qHeader.setOrientation(LinearLayout.HORIZONTAL);
+        qHeader.setGravity(Gravity.CENTER_VERTICAL);
+        queueTitleTv = UiKit.tv(a, "Очередь", 18f, UiKit.TEXT, Fonts.titleBold());
+        qHeader.addView(queueTitleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        qHeader.addView(UiKit.tapIcon(a, R.drawable.encore_icon_x, UiKit.SUB, 20, v -> hideQueue()));
+        handleWrap.addView(qHeader, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        attachQueueDismissGesture(handleWrap);
+        queueSheet.addView(handleWrap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View div = new View(a);
+        div.setBackgroundColor(0x1FFFFFFF);
+        queueSheet.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, a.dp(1)));
+
+        queueScroll = new ScrollView(a);
+        queueScroll.setVerticalScrollBarEnabled(false);
+        queueListBox = new LinearLayout(a);
+        queueListBox.setOrientation(LinearLayout.VERTICAL);
+        queueListBox.setPadding(a.dp(4), a.dp(4), a.dp(4), a.getBottomInset() + a.dp(20));
+        queueScroll.addView(queueListBox);
+        queueSheet.addView(queueScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        int sheetH = Math.round(a.getResources().getDisplayMetrics().heightPixels * 0.72f);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, sheetH, Gravity.BOTTOM);
+        root.addView(queueSheet, slp);
+    }
+
+    boolean isQueueOpen() { return queueOpen; }
+
+    void showQueue() {
+        PlayerService s = PlayerService.instance;
+        if (s == null || s.queue.isEmpty()) {
+            a.toast("Очередь пуста");
+            return;
+        }
+        queueOpen = true;
+        final List<Track> snapshot = new ArrayList<>(s.queue);
+        final int cur = s.index;
+        queueTitleTv.setText("Очередь · " + snapshot.size());
+        queueListBox.removeAllViews();
+        queueBinders.clear();
+        for (int i = 0; i < snapshot.size(); i++) {
+            final int idx = i;
+            final Track qt = snapshot.get(i);
+            View row = UiKit.trackRow(a, qt, null, true, queueBinders,
+                    v -> {
+                        a.playFromList(snapshot, idx);
+                        hideQueue();
+                    },
+                    v -> { a.openAddToPlaylistDialog(qt); return true; });
+            if (i == cur) {
+                row.setBackground(UiKit.gd(a, 0x1A1ED760, 10f));
+            }
+            queueListBox.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        int h = queueSheet.getLayoutParams().height;
+        queueScrim.setVisibility(View.VISIBLE);
+        queueScrim.animate().cancel();
+        queueScrim.animate().alpha(1f).setDuration(200).start();
+        queueSheet.setVisibility(View.VISIBLE);
+        queueSheet.setTranslationY(h);
+        queueSheet.animate().cancel();
+        queueSheet.animate().translationY(0f).setDuration(260)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f)).start();
+        if (cur > 1) {
+            queueScroll.post(() -> queueScroll.smoothScrollTo(0, Math.max(0, (cur - 1) * a.dp(60))));
+        } else {
+            queueScroll.post(() -> queueScroll.scrollTo(0, 0));
+        }
+    }
+
+    void hideQueue() {
+        if (!queueOpen && queueSheet.getVisibility() != View.VISIBLE) return;
+        queueOpen = false;
+        int h = queueSheet.getHeight() > 0 ? queueSheet.getHeight() : queueSheet.getLayoutParams().height;
+        queueScrim.animate().cancel();
+        queueScrim.animate().alpha(0f).setDuration(180).withEndAction(() -> queueScrim.setVisibility(View.GONE)).start();
+        queueSheet.animate().cancel();
+        queueSheet.animate().translationY(h).setDuration(220)
+                .withEndAction(() -> {
+                    queueSheet.setVisibility(View.GONE);
+                    queueSheet.setTranslationY(0f);
+                }).start();
+    }
+
+    private void attachQueueDismissGesture(View handle) {
+        final float[] downY = new float[1];
+        handle.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY[0] = ev.getRawY();
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dy = Math.max(0f, ev.getRawY() - downY[0]);
+                    queueSheet.setTranslationY(dy);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL: {
+                    float dy = ev.getRawY() - downY[0];
+                    if (dy > a.dp(80)) hideQueue();
+                    else queueSheet.animate().translationY(0f).setDuration(160).start();
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    private void attachNextRowSwipeUp(View v) {
+        final float[] downY = new float[1];
+        final boolean[] opened = new boolean[1];
+        v.setOnTouchListener((view, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY[0] = ev.getRawY();
+                    opened[0] = false;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    if (!opened[0] && (downY[0] - ev.getRawY()) > a.dp(28)) {
+                        opened[0] = true;
+                        showQueue();
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (opened[0]) {
+                        opened[0] = false;
+                        return true;
+                    }
+                    return false;
+            }
+            return false;
+        });
+    }
+
+    private void attachDownDismiss(View v) {
+        final float[] downY = new float[1];
+        v.setOnTouchListener((view, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                downY[0] = ev.getRawY();
+                return true;
+            } else if (act == MotionEvent.ACTION_UP) {
+                if (ev.getRawY() - downY[0] > a.dp(56)) {
+                    a.hidePlayer();
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    private void attachArtGestures(final View artWrap) {
+        final GestureDetector gd = new GestureDetector(a, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onDoubleTap(MotionEvent e) {
+                a.toggleLikeFromUi();
+                if (heart != null) {
+                    heart.animate().cancel();
+                    heart.setScaleX(1.35f);
+                    heart.setScaleY(1.35f);
+                    heart.animate().scaleX(1f).scaleY(1f).setDuration(220).start();
+                }
+                return true;
+            }
+            @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                if (e1 == null || e2 == null) return false;
+                float dx = e2.getX() - e1.getX();
+                float dy = e2.getY() - e1.getY();
+                int minDist = a.dp(56);
+                if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > minDist) {
+                    float dir = dx < 0 ? -1f : 1f;
+                    artWrap.animate().cancel();
+                    artWrap.animate().translationX(dir * a.dp(44)).alpha(0.35f).setDuration(110).withEndAction(() -> {
+                        if (dx < 0) a.nextTrack();
+                        else a.prevTrack();
+                        artWrap.setTranslationX(-dir * a.dp(44));
+                        artWrap.animate().translationX(0f).alpha(1f).setDuration(170).start();
+                    }).start();
+                    return true;
+                }
+                if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > minDist) {
+                    if (dy < 0) showQueue();
+                    else a.hidePlayer();
+                    return true;
+                }
+                return false;
+            }
+        });
+        artWrap.setOnTouchListener((v, ev) -> gd.onTouchEvent(ev));
     }
 
     private FrameLayout wrapCenter(final View child) {
@@ -355,11 +597,17 @@ final class PlayerOverlay {
 
     void setInsets(int top, int bottom) {
         col.setPadding(a.dp(18), top + a.dp(4), a.dp(18), bottom + a.dp(8));
+        if (queueListBox != null) {
+            queueListBox.setPadding(a.dp(14), 0, a.dp(14), bottom + a.dp(18));
+        }
     }
 
     void setVisible(boolean visible) {
         root.setVisibility(visible ? View.VISIBLE : View.GONE);
-        if (!visible && vinylDisc != null) vinylDisc.setSpinning(false);
+        if (!visible) {
+            if (vinylDisc != null) vinylDisc.setSpinning(false);
+            if (queueOpen) hideQueue();
+        }
     }
 
     void pauseAnim() {
@@ -537,13 +785,36 @@ final class PlayerOverlay {
             nextRow.setVisibility(View.GONE);
         }
 
-        // Пробников больше нет: полные треки стримятся напрямую или играют с устройства
+        // Полные треки (с устройства / кэша / стриминга) или 30с превью Spotify как последний фолбэк
+        boolean savedInLib = LocalLibrary.has(a, t.id);
         source.setVisibility(View.VISIBLE);
-        source.setText(local ? "На устройстве" : "Стриминг · полный трек");
+        // Ошибка воспроизведения — показываем карточкой, чтобы не зависеть от тоста
+        boolean showErr = s.error != null && !s.error.isEmpty() && !s.playing && !s.preparing;
+        String prevLabel = s.durationMs > 0 ? ("Превью · " + UiKit.fmt(s.durationMs)) : "Короткий отрывок";
+        source.setText(showErr ? "Не играет"
+                : (s.preview ? prevLabel : (savedInLib ? "На устройстве" : (local ? "Из кэша · полный трек" : "Стриминг · полный трек"))));
         statusCard.setVisibility(View.GONE);
         openRow.setVisibility(View.GONE);
+        if (showErr) {
+            statusCard.setVisibility(View.VISIBLE);
+            statusIcon.setImageResource(R.drawable.sp_ic_error);
+            statusIcon.setColorFilter(UiKit.RED);
+            statusText.setText(s.error);
+            statusText.setTextColor(UiKit.RED);
+            String detail;
+            if (s.error.startsWith("Нет интернета")) detail = "Включи интернет или скачай трек заранее";
+            else if (s.error.startsWith("Звук занят")) detail = "Другое приложение удерживает аудиофокус";
+            else if (savedInLib) detail = "Файл на устройстве не читается — попробуй перекачать";
+            else detail = "Нет на YouTube, SoundCloud и Muzofond";
+            statusDetail.setText(detail);
+            statusDetail.setVisibility(View.VISIBLE);
+            statusPct.setText("");
+            statusBar.setVisibility(View.GONE);
+        } else {
+            statusBar.setVisibility(View.VISIBLE);
+        }
         if (dlIcon != null && dlLabel != null) {
-            if (local) {
+            if (savedInLib) {
                 dlIcon.setImageResource(R.drawable.sp_ic_check_circle);
                 dlIcon.setColorFilter(UiKit.GREEN);
                 dlLabel.setText("В Music");

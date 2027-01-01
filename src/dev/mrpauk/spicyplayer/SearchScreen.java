@@ -258,24 +258,21 @@ final class SearchScreen {
                 final SpotifyApi.Results r = SpotifyApi.search(q, a.authToken);
                 a.runOnUiThread(() -> { if (gen == searchGen) renderResults(r, q); });
             } catch (final SpotifyApi.AuthException ae) {
+                // Не мучаем пользователя ожиданием и кнопкой входа: сразу ищем в открытом каталоге Deezer,
+                // а сессию Spotify чиним тихо в фоне.
+                Log.i(TAG, "search auth expired -> instant Deezer fallback");
+                final SpotifyApi.Results r = Recs.searchFullDeezer(q);
                 a.runOnUiThread(() -> {
                     if (gen != searchGen) return;
                     a.onTokenExpired();
-                    resultsBox.removeAllViews();
-                    if (attempt < 4) {
-                        resultsBox.addView(centerMsg("Обновляем сессию Spotify…", UiKit.SUB));
-                        a.ui.postDelayed(() -> { if (gen == searchGen) doSearch(q, attempt + 1); }, 2500);
-                        return;
-                    }
-                    resultsBox.addView(centerMsg("Сессия Spotify истекла — войдите заново.", UiKit.SUB));
-                    resultsBox.addView(loginButton());
+                    renderResults(r, q);
                 });
             } catch (final Throwable e) {
                 Log.w(TAG, "search: " + e);
                 a.runOnUiThread(() -> {
                     if (gen != searchGen) return;
                     resultsBox.removeAllViews();
-                    resultsBox.addView(centerMsg("Ошибка сети: " + e.getMessage(), UiKit.SUB));
+                    resultsBox.addView(centerMsg("Нет связи с сервером. Попробуй чуть позже.", UiKit.SUB));
                 });
             }
         }, "sp-search").start();
@@ -284,31 +281,27 @@ final class SearchScreen {
     private void renderOfflineResults(String q) {
         String needle = q.toLowerCase();
         List<Track> localHits = new ArrayList<>();
-        List<Track> otherHits = new ArrayList<>();
         for (Track t : a.mergedLibrary()) {
-            if (t == null) continue;
+            if (t == null || !LocalLibrary.has(a, t.id)) continue;
             String hay = ((t.title == null ? "" : t.title) + " " + (t.artists == null ? "" : t.artists)
                     + " " + (t.album == null ? "" : t.album)).toLowerCase();
             if (!hay.contains(needle)) continue;
-            if (LocalLibrary.has(a, t.id)) localHits.add(t);
-            else otherHits.add(t);
+            localHits.add(t);
         }
-        List<Track> hits = new ArrayList<>(localHits);
-        hits.addAll(otherHits);
         resultsBox.removeAllViews();
         a.searchBinders.clear();
         resultTracks.clear();
-        resultTracks.addAll(hits);
-        if (hits.isEmpty()) {
-            resultsBox.addView(centerMsg("Нет интернета — на устройстве ничего не найдено по запросу «" + q + "»", UiKit.SUB));
+        resultTracks.addAll(localHits);
+        if (localHits.isEmpty()) {
+            resultsBox.addView(centerMsg("Нет интернета — скачанных треков по запросу «" + q + "» нет", UiKit.SUB));
             return;
         }
-        resultsBox.addView(sectionTitle("Найдено на устройстве (оффлайн)"));
-        for (int i = 0; i < hits.size(); i++) {
+        resultsBox.addView(sectionTitle("Скачано на устройстве"));
+        for (int i = 0; i < localHits.size(); i++) {
             final int idx = i;
-            final Track t = hits.get(i);
+            final Track t = localHits.get(i);
             resultsBox.addView(UiKit.trackRow(a, t, null, true, a.searchBinders,
-                    v -> a.playFromList(resultTracks, idx),
+                    v -> { Store.addSearch(a, q); a.playFromList(resultTracks, idx); },
                     v -> { a.openAddToPlaylistDialog(t); return true; }),
                     new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
@@ -355,7 +348,7 @@ final class SearchScreen {
                 final int idx = i;
                 final Track t = r.tracks.get(i);
                 resultsBox.addView(UiKit.trackRow(a, t, null, true, a.searchBinders,
-                        v -> a.playFromList(resultTracks, idx),
+                        v -> { Store.addSearch(a, q); a.playFromList(resultTracks, idx); },
                         v -> { a.openAddToPlaylistDialog(t); return true; }),
                         new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             }

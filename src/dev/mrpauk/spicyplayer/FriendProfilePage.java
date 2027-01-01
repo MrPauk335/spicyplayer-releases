@@ -361,9 +361,16 @@ final class FriendProfilePage {
                     else if (w == 1) a.friends.pickTrackFor(f);
                     else if (w == 2) a.friends.pickPlaylistFor(f);
                     else {
-                        Social.get(a).removeFriend(f.id);
-                        a.toast("Удалён из друзей");
-                        a.closeFriendProfile();
+                        new AlertDialog.Builder(a)
+                                .setTitle("Удалить из друзей?")
+                                .setMessage("Убрать " + (f.name == null || f.name.isEmpty() ? Social.formatId(f.id) : f.name) + " из списка друзей?")
+                                .setPositiveButton("Удалить", (d2, w2) -> {
+                                    Social.get(a).removeFriend(f.id);
+                                    a.toast("Удалён из друзей");
+                                    a.closeFriendProfile();
+                                })
+                                .setNegativeButton("Отмена", null)
+                                .show();
                     }
                 })
                 .show();

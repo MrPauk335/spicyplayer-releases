@@ -90,7 +90,7 @@ final class Updater {
                     .setTitle("Не удалось установить обновление")
                     .setMessage(err + "\n\nМожно попробовать запасной установщик или открыть страницу релиза.")
                     .setNegativeButton("Закрыть", null)
-                    .setNeutralButton("Открыть GitHub", (d, w) -> {
+                    .setNeutralButton("Скачать вручную", (d, w) -> {
                         try {
                             a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(DOWNLOAD_PAGE_URL)));
                         } catch (Throwable ignored) {}
@@ -318,7 +318,7 @@ final class Updater {
                     String actual = sha256(tmp);
                     if (!info.sha256.equalsIgnoreCase(actual)) {
                         tmp.delete();
-                        throw new Exception("контрольная сумма SHA-256 не совпала");
+                        throw new Exception("файл обновления повредился — попробуй ещё раз");
                     }
                 }
                 if (dst.exists()) dst.delete();

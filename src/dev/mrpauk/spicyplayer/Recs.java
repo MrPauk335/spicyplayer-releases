@@ -528,7 +528,9 @@ public final class Recs {
                     item.uri = "deezer:album:" + id;
                     item.title = title;
                     item.subtitle = arName.isEmpty() ? "Альбом" : "Альбом · " + arName;
-                    item.art = it.optString("cover_medium", "");
+                    item.art = it.optString("cover_xl", "");
+                    if (item.art.isEmpty()) item.art = it.optString("cover_big", "");
+                    if (item.art.isEmpty()) item.art = it.optString("cover_medium", "");
                     r.albums.add(item);
                 }
             }
@@ -704,8 +706,8 @@ public final class Recs {
             long alId = al.optLong("id", 0);
             if (alId > 0) t.albumUri = "deezer:album:" + alId;
             t.album = al.optString("title", "");
-            t.art = al.optString("cover_medium", "");
-            if (t.art.isEmpty()) t.art = al.optString("cover_big", "");
+            t.art = al.optString("cover_big", "");
+            if (t.art.isEmpty()) t.art = al.optString("cover_medium", "");
         }
         t.durationMs = o.optLong("duration", 0) * 1000L;
         t.preview = ""; // ссылка протухает за ~15 минут — резолвим при игре

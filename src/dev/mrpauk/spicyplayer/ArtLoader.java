@@ -49,9 +49,26 @@ public final class ArtLoader {
         return new File(dir, key(url));
     }
 
+    /** Поднимает разрешение известных CDN-обложек (Spotify 300/64→640, Deezer 250/500→1000, iTunes 100→600). */
+    static String upgradeUrl(String url) {
+        if (url == null || url.isEmpty()) return url;
+        if (url.contains("ab67616d00001e02")) return url.replace("ab67616d00001e02", "ab67616d0000b273");
+        if (url.contains("ab67616d00004851")) return url.replace("ab67616d00004851", "ab67616d0000b273");
+        if (url.contains("dzcdn.net/images/cover/")) {
+            return url.replace("250x250-000000-80-0-0.jpg", "1000x1000-000000-80-0-0.jpg")
+                    .replace("500x500-000000-80-0-0.jpg", "1000x1000-000000-80-0-0.jpg");
+        }
+        if (url.contains("mzstatic.com/") && url.contains("100x100bb")) {
+            return url.replace("100x100bb", "600x600bb");
+        }
+        return url;
+    }
+
     /** Synchronous load (memory -> disk -> network). Call from a worker thread. */
     public static Bitmap getSync(Context c, String url) {
         if (url == null || url.isEmpty()) return null;
+        String origUrl = url;
+        url = upgradeUrl(url);
         Bitmap b = MEM.get(url);
         if (b != null) return b;
         if (url.startsWith("content://")) {
@@ -60,7 +77,7 @@ public final class ArtLoader {
                     .openInputStream(android.net.Uri.parse(url))) {
                 if (in == null) return null;
                 byte[] data = readAll(in);
-                b = decodeScaled(data, 720);
+                b = decodeScaled(data, 1080);
                 if (b != null) MEM.put(url, b);
                 return b;
             } catch (Throwable t) {
@@ -72,6 +89,12 @@ public final class ArtLoader {
             for (int attempt = 0; attempt < 2; attempt++) {
                 if (!f.exists() || f.length() == 0) {
                     byte[] data = SpotifyApi.httpGetBytes(url, "Mozilla/5.0 (Linux; Android 16) SpicyPlayer/2.0");
+                    if ((data == null || data.length == 0) && !url.equals(origUrl)) {
+                        // Если HD-версия вдруг не нашлась — откатываемся на исходную ссылку
+                        url = origUrl;
+                        f = cacheFile(c, url);
+                        data = SpotifyApi.httpGetBytes(url, "Mozilla/5.0 (Linux; Android 16) SpicyPlayer/2.0");
+                    }
                     if (data == null || data.length == 0) {
                         android.util.Log.w("SpicyPlayer", "art: download failed " + url);
                         return null;
@@ -84,7 +107,7 @@ public final class ArtLoader {
                         tmp.delete();
                     }
                     if (!f.exists()) {
-                        b = decodeScaled(data, 720);
+                        b = decodeScaled(data, 1080);
                         if (b != null) MEM.put(url, b);
                         return b;
                     }
@@ -94,7 +117,7 @@ public final class ArtLoader {
                 BitmapFactory.decodeFile(f.getAbsolutePath(), o);
                 int sample = 1;
                 int max = Math.max(o.outWidth, o.outHeight);
-                while (max / sample > 720) sample *= 2;
+                while (max / sample > 1080) sample *= 2;
                 BitmapFactory.Options o2 = new BitmapFactory.Options();
                 o2.inSampleSize = sample;
                 b = BitmapFactory.decodeFile(f.getAbsolutePath(), o2);
@@ -135,12 +158,13 @@ public final class ArtLoader {
     /** Async load into an ImageView (checks view tag so recycled rows don't flash wrong art). */
     public static void load(final Context c, final ImageView iv, final String url) {
         if (iv == null) return;
-        iv.setTag(url == null ? "" : url);
-        if (url == null || url.isEmpty()) {
+        final String u = upgradeUrl(url);
+        iv.setTag(u == null ? "" : u);
+        if (u == null || u.isEmpty()) {
             iv.setImageDrawable(null);
             return;
         }
-        Bitmap cached = MEM.get(url);
+        Bitmap cached = MEM.get(u);
         if (cached != null) {
             iv.setImageBitmap(cached);
             return;
@@ -148,11 +172,11 @@ public final class ArtLoader {
         iv.setImageDrawable(null);
         final Context app = c.getApplicationContext();
         POOL.execute(() -> {
-            final Bitmap b = getSync(app, url);
+            final Bitmap b = getSync(app, u);
             if (b == null) return;
             MAIN.post(() -> {
                 Object tag = iv.getTag();
-                if (tag != null && url.equals(tag)) iv.setImageBitmap(b);
+                if (tag != null && u.equals(tag)) iv.setImageBitmap(b);
             });
         });
     }

@@ -307,7 +307,7 @@ final class CollectionPage {
                 loading.setGravity(Gravity.CENTER);
                 loading.setPadding(a.dp(24), a.dp(44), a.dp(24), a.dp(24));
                 listBox.addView(loading, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            } else if (fetchQuery != null && !fetchQuery.isEmpty() && !fetchedOnce) {
+            } else if (fetchQuery != null && !fetchQuery.isEmpty() && !fetchedOnce && a.isOnline()) {
                 fetchTracks();
             } else {
                 TextView empty = UiKit.tv(a, emptyText(), 15f, UiKit.SUB, Fonts.uiRegular());
@@ -425,7 +425,10 @@ final class CollectionPage {
             if (!canUpgradeDeezer) return;
         }
         final String token = a.authToken;
-        if (!a.isOnline()) return;
+        if (!a.isOnline()) {
+            scheduleArtistRetry();
+            return;
+        }
         overviewStarted = true;
         final boolean useDeezerOnly = artistUri.startsWith("deezer:artist:") || token == null || token.isEmpty();
         new Thread(() -> {
@@ -490,8 +493,7 @@ final class CollectionPage {
         overviewRetries++;
         a.ui.postDelayed(() -> {
             if (!a.isPageOpen(this) || overview != null || overviewStarted) return;
-            String token = a.authToken;
-            if (token != null && !token.isEmpty()) startArtistOverview();
+            if (a.isOnline()) startArtistOverview();
             else scheduleArtistRetry();
         }, 1500);
     }
@@ -501,17 +503,20 @@ final class CollectionPage {
         albumRetries++;
         a.ui.postDelayed(() -> {
             if (!a.isPageOpen(this) || albumFetched || albumStarted) return;
-            String token = a.authToken;
-            if (token != null && !token.isEmpty()) startAlbumFetch();
-            else scheduleAlbumRetry();
-        }, 1500);
+            if (a.isOnline()) {
+                startAlbumFetch();
+            } else {
+                scheduleAlbumRetry();
+            }
+        }, 2500);
     }
 
     /** Все треки альбома (Spotify queryAlbumTracks с поиском по имени при пустом albumUri + Deezer-фолбэк). */
     private void startAlbumFetch() {
         if (albumStarted || albumFetched) return;
         if (!a.isOnline()) {
-            albumFetched = true;
+            // Не помечаем альбом загруженным в офлайне — догрузим автоматически, когда вернётся сеть
+            scheduleAlbumRetry();
             return;
         }
         final String token = a.authToken;
@@ -618,7 +623,15 @@ final class CollectionPage {
                 rightStat.setText("");
                 return;
             }
-            int loc = localCount();
+            int loc = 0, qCnt = 0, failCnt = 0;
+            SyncStatus.State st = a.syncState;
+            for (Track t : tracks) {
+                if (t == null) continue;
+                int code = LocalLibrary.has(a, t.id) ? SyncStatus.ST_LOCAL : SyncStatus.codeFor(a, t, st);
+                if (code == SyncStatus.ST_LOCAL) loc++;
+                else if (code == SyncStatus.ST_DOWNLOADING || code == SyncStatus.ST_QUEUED) qCnt++;
+                else if (code == SyncStatus.ST_FAILED) failCnt++;
+            }
             if (KIND_LOCAL.equals(kind)) {
                 rightStat.setText("✓ Все на устройстве");
                 rightStat.setTextColor(UiKit.GREEN);
@@ -626,8 +639,12 @@ final class CollectionPage {
                 rightStat.setText("✓ " + loc + " из " + tracks.size() + " на устройстве");
                 rightStat.setTextColor(UiKit.GREEN);
             } else {
-                rightStat.setText("На устройстве: " + loc + " из " + tracks.size());
-                rightStat.setTextColor(UiKit.SUB);
+                StringBuilder sb = new StringBuilder();
+                sb.append("На устройстве: ").append(loc).append("/").append(tracks.size());
+                if (qCnt > 0) sb.append(" · в очереди ").append(qCnt);
+                if (failCnt > 0) sb.append(" · ошибок ").append(failCnt);
+                rightStat.setText(sb.toString());
+                rightStat.setTextColor(failCnt > 0 && qCnt == 0 ? UiKit.AMBER : UiKit.SUB);
             }
         };
         a.pageBinders.add(r);
@@ -635,7 +652,7 @@ final class CollectionPage {
     }
 
     private void fetchTracks() {
-        if (fetchStarted) return;
+        if (fetchStarted || !a.isOnline()) return;
         fetchStarted = true;
         TextView loading = UiKit.tv(a, "Загружаем треки…", 15f, UiKit.SUB, Fonts.uiRegular());
         loading.setGravity(Gravity.CENTER);
@@ -644,7 +661,8 @@ final class CollectionPage {
         listBox.addView(loading);
         a.fetchTracks(fetchQuery, fetchMust, list -> {
             fetchStarted = false;
-            fetchedOnce = true;
+            if (!a.isPageOpen(this)) return;
+            fetchedOnce = a.isOnline();
             if (list != null && !list.isEmpty()) {
                 tracks = new ArrayList<>(list);
                 // подтянуть обложку из треков, если у страницы её не было
@@ -694,8 +712,7 @@ final class CollectionPage {
                         a.openExportPlaylistDialog(title, tracks);
                     } else if (which == 1) {
                         if (!a.isOnline()) { a.toast("Нет интернета для загрузки"); return; }
-                        int added = DeviceSync.get(a).downloadTracks(tracks);
-                        a.toast(added > 0 ? ("Добавлено в загрузку: " + added) : "Все треки уже на устройстве");
+                        handleDownloadAll();
                     } else if (which == 2) {
                         a.openDeleteTracksDialog(title, tracks, kind, userPlaylistId, this::reload);
                     } else if (which == 3 && userPlaylistId != null) {
@@ -707,6 +724,64 @@ final class CollectionPage {
                     }
                 })
                 .show();
+    }
+
+    private void handleDownloadAll() {
+        final DeviceSync ds = DeviceSync.get(a);
+        final DeviceSync.DownloadResult plan = ds.downloadTracksDetailed(tracks, false);
+        if (plan.totalValid == 0) {
+            a.toast("В списке нет треков");
+            return;
+        }
+        if (plan.missingCount() == 0) {
+            // Всё уже на диске — закрепляем, чтобы автоочистка не удалила плейлист снова
+            ds.downloadTracksDetailed(tracks, true);
+            a.toast("Все " + plan.alreadyLocal + " " + tracksWord(plan.alreadyLocal) + " уже на устройстве (защищены)");
+            return;
+        }
+        if (plan.overLimit) {
+            String msg = "Лимит " + plan.maxMb + " МБ заполнен.\n\n"
+                    + "Сейчас занято: " + plan.usedMb + " МБ (защищено " + plan.protectedMb + " МБ"
+                    + (plan.evictableMb > 0 ? (", кэш " + plan.evictableMb + " МБ") : "") + ").\n"
+                    + "Нужно для оставшихся " + plan.missingCount() + " " + tracksWord(plan.missingCount())
+                    + ": ~" + plan.needMb + " МБ (не хватает ~" + plan.shortageMb + " МБ).\n\n"
+                    + "Старые защищённые треки (лайки, недавние, ручные загрузки) автоматически не удаляются.";
+            android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(a)
+                    .setTitle("Не хватает места в лимите")
+                    .setMessage(msg)
+                    .setNegativeButton("Отмена", null)
+                    .setNeutralButton("Всё равно скачать", (d, w) -> commitDownloadAll(ds));
+            if (plan.maxMb < 2048) {
+                b.setPositiveButton("Лимит 2 ГБ и скачать", (d, w) -> {
+                    ds.setMaxMb(2048);
+                    commitDownloadAll(ds);
+                });
+            } else {
+                b.setPositiveButton("Без лимита и скачать", (d, w) -> {
+                    ds.setMaxMb(0);
+                    commitDownloadAll(ds);
+                });
+            }
+            b.show();
+            return;
+        }
+        commitDownloadAll(ds);
+    }
+
+    private void commitDownloadAll(DeviceSync ds) {
+        DeviceSync.DownloadResult r = ds.downloadTracksDetailed(tracks, true);
+        if (r.queued == 0 && r.alreadyQueued > 0) {
+            a.toast("Уже в очереди: " + r.alreadyQueued + " (на устройстве " + r.alreadyLocal + " из " + r.totalValid + ")");
+        } else if (r.queued > 0) {
+            String msg = "В очереди загрузки: " + r.queued + " " + tracksWord(r.queued) + " (~" + r.needMb + " МБ)";
+            if (r.maxMb > 0 && r.evictableCount > 0 && r.usedMb + r.needMb > r.maxMb) {
+                msg += " · старый кэш освободится";
+            }
+            a.toast(msg);
+        } else {
+            a.toast("Все треки уже на устройстве");
+        }
+        refresh();
     }
 
     private String emptyText() {

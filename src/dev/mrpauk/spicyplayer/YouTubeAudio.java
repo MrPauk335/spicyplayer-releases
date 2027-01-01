@@ -62,6 +62,10 @@ public final class YouTubeAudio {
         public int durSec = 0;
         /** Альбомный трек из каталога YouTube Music (ATV): та же версия, что в стриминге. */
         public boolean atv = false;
+        /** Доп. метаданные кандидата (SoundCloud: publisher_metadata.artist). */
+        public String meta = "";
+        /** SoundCloud: число прослушиваний — лёгкий тай-брейк при равном счёте. */
+        public long plays = 0;
     }
 
     public static final class Stream {
@@ -114,6 +118,16 @@ public final class YouTubeAudio {
 
     private static volatile String visitorData = "";
     private static volatile long visitorAt = 0;
+    /** Экономия места (как в Spotify Normal/Low): предпочитать ~48 кбит/с HE-AAC (itag 139) вместо ~128 кбит/с (itag 140). */
+    private static volatile boolean economyQuality = false;
+
+    public static void setEconomyQuality(boolean on) {
+        economyQuality = on;
+    }
+
+    public static boolean isEconomyQuality() {
+        return economyQuality;
+    }
 
     // ------------------------------------------------------------------ HTTP
 
@@ -461,7 +475,13 @@ public final class YouTubeAudio {
                 if (!mp4) continue;   // webm/opus не берём: сохраняем как .m4a и играем MediaPlayer'ом
                 int itag = f.optInt("itag", 0);
                 int br = f.optInt("bitrate", 0);
-                int score = (itag == 140 ? 100000 : 0) + br / 1000;
+                int score;
+                if (economyQuality) {
+                    // Предпочитаем itag 139 (~48 кбит/с HE-AAC), иначе самый лёгкий audio/mp4.
+                    score = (itag == 139 ? 100000 : 0) - br / 1000;
+                } else {
+                    score = (itag == 140 ? 100000 : 0) + br / 1000;
+                }
                 if (score > bestScore) {
                     bestScore = score;
                     Stream s = new Stream();
@@ -628,6 +648,26 @@ public final class YouTubeAudio {
         return s.replaceAll("\\s+", " ").trim();
     }
 
+    /**
+     * Название только из букв/цифр — для поисковых запросов: «сумасшедшая ⊥____⊥» → «сумасшедшая».
+     * С символами вроде ⊥____⊥ поиск YouTube возвращает 0 результатов, хотя сам ролик есть.
+     */
+    static String searchTitle(String s) {
+        if (s == null) return "";
+        String r = Normalizer.normalize(s, Normalizer.Form.NFKC);
+        r = r.replaceAll("[^\\p{L}\\p{N}\\s]+", " ");
+        return r.replaceAll("\\s+", " ").trim();
+    }
+
+    /** Есть ли в тексте ролика стоп-слово, которого нет в названии самого трека. */
+    static boolean hasBadWord(String textLower, String rawTrackTitle) {
+        String rawT = rawTrackTitle == null ? "" : rawTrackTitle.toLowerCase(Locale.ROOT);
+        for (String w : BAD_WORDS) {
+            if (hasWord(textLower, w) && !hasWord(rawT, w)) return true;
+        }
+        return false;
+    }
+
     private static boolean hasWord(String text, String w) {
         w = w.trim();
         if (w.isEmpty()) return false;
@@ -635,14 +675,14 @@ public final class YouTubeAudio {
         return Pattern.compile("(?<![a-zа-я0-9ё])" + Pattern.quote(w) + "(?![a-zа-я0-9ё])").matcher(text).find();
     }
 
-    private static Set<String> words(String s) {
+    static Set<String> words(String s) {
         Set<String> out = new HashSet<>();
         if (s == null) return out;
         for (String w : s.split(" ")) if (!w.isEmpty()) out.add(w);
         return out;
     }
 
-    private static int common(Set<String> a, Set<String> b) {
+    static int common(Set<String> a, Set<String> b) {
         int n = 0;
         for (String w : a) if (b.contains(w)) n++;
         return n;
@@ -718,7 +758,7 @@ public final class YouTubeAudio {
     }
 
     /** Проверка совпадения исполнителя (с учётом кириллица↔латиница транслитерации и всех соавторов). */
-    private static double artistMatchScore(String titleFull, String ch, String trackArtists) {
+    static double artistMatchScore(String titleFull, String ch, String trackArtists) {
         if (trackArtists == null || trackArtists.trim().isEmpty()) return 1.0;
         String hayRaw = titleFull + " " + ch;
         String hayTr = normPhonetic(hayRaw);
@@ -886,6 +926,8 @@ public final class YouTubeAudio {
         int ci = a.indexOf(", ");
         if (ci > 0) a = a.substring(0, ci);
         a = a.trim();
+        // «чистое» название без символов/эмодзи — отдельные запросы (см. searchTitle)
+        String st = searchTitle(t);
         double exp = durationMs / 1000.0;
         List<Cand> pool = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -894,6 +936,10 @@ public final class YouTubeAudio {
         LinkedHashSet<String> musicQueries = new LinkedHashSet<>();
         if (!a.isEmpty()) addQuery(musicQueries, a + " " + t);
         addQuery(musicQueries, t);
+        if (!st.isEmpty() && !st.equalsIgnoreCase(t)) {
+            if (!a.isEmpty()) addQuery(musicQueries, a + " " + st);
+            addQuery(musicQueries, st);
+        }
         for (String q : musicQueries) {
             List<Cand> items;
             try {
@@ -939,6 +985,10 @@ public final class YouTubeAudio {
         if (!a.isEmpty()) addQuery(queries, a + " " + t + " topic");
         if (!a.isEmpty()) addQuery(queries, t + " " + a + " песня");
         addQuery(queries, t);
+        if (!st.isEmpty() && !st.equalsIgnoreCase(t)) {
+            if (!a.isEmpty()) addQuery(queries, a + " " + st);
+            addQuery(queries, st);
+        }
         int qi = 0;
         for (String q : queries) {
             if (qi > 0 && hasExact(pool, exp)) break;

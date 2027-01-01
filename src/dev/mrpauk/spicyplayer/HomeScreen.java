@@ -354,9 +354,6 @@ final class HomeScreen {
                     RecsStore.addShown(a, ids);
                     if (user) {
                         a.toast("Лента обновлена");
-                        List<Track> recTracks = new ArrayList<>();
-                        for (Recs.Shelf s : fs) recTracks.addAll(s.tracks);
-                        a.promptDownloadTracks("Обновлённые рекомендации", recTracks, false);
                     }
                 } else if (user) {
                     a.toast("Не удалось обновить ленту — проверь сеть");
